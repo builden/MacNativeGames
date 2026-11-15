@@ -239,19 +239,37 @@ NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) { r
 
 // Buffer objects reference their pool; they do not own the backing allocation.
 typedef struct{NVNdevice *dev;pool_t *pool;int64_t off;uint64_t size;} totk_buffer_builder;
-typedef struct{uint32_t magic;pool_t *pool;int64_t off;uint64_t size;} totk_buffer;
+typedef struct{uint32_t magic;pool_t *pool;uint64_t reserved;int64_t off;uint64_t size;} totk_buffer;
 FITS(totk_buffer_builder,NVNbufferBuilder);FITS(totk_buffer,NVNbuffer);
+_Static_assert(offsetof(totk_buffer,off)==0x18&&offsetof(totk_buffer,size)==0x20,"NVNbuffer ring-allocator field offsets");
+static uint64_t guest_main_caller(void);
 NVN(nvnBufferBuilderSetDevice, void, NVNbufferBuilder *b,NVNdevice *d){((totk_buffer_builder *)b)->dev=d;}
 NVN(nvnBufferBuilderSetDefaults, void, NVNbufferBuilder *b){NVNdevice *d=((totk_buffer_builder *)b)->dev;memset(b,0,sizeof(totk_buffer_builder));((totk_buffer_builder *)b)->dev=d;}
 NVN(nvnBufferBuilderSetStorage, void, NVNbufferBuilder *b,NVNmemoryPool *p,ptrdiff_t off,size_t size){totk_buffer_builder *v=(void *)b;v->pool=(void *)p;v->off=off;v->size=size;}
-NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *b,const NVNbufferBuilder *builder){const totk_buffer_builder *v=(const void *)builder;if(!v->pool||v->pool->magic!=MAGIC('P','O','O','L')||v->off<0||(uint64_t)v->off>v->pool->size||v->size>v->pool->size-(uint64_t)v->off)return 0;*(totk_buffer *)b=(totk_buffer){MAGIC('B','U','F',0),v->pool,v->off,v->size};return 1;}
+NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *b,const NVNbufferBuilder *builder){const totk_buffer_builder *v=(const void *)builder;if(!v->pool||v->pool->magic!=MAGIC('P','O','O','L')||v->off<0||(uint64_t)v->off>v->pool->size||v->size>v->pool->size-(uint64_t)v->off)return 0;*(totk_buffer *)b=(totk_buffer){MAGIC('B','U','F',0),v->pool,0,v->off,v->size};return 1;}
 NVN(nvnBufferFinalize, void, NVNbuffer *b){memset(b,0,sizeof(totk_buffer));}
 NVN(nvnBufferMap, void *, const NVNbuffer *b){const totk_buffer *v=(const void *)b;return v->pool&&v->pool->mem?v->pool->mem+v->off:NULL;}
 NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *b){return (uintptr_t)h_nvnBufferMap(b);}
 NVN(nvnBufferGetMemoryPool, NVNmemoryPool *, const NVNbuffer *b){return (void *)((const totk_buffer *)b)->pool;}
 NVN(nvnBufferGetMemoryOffset, ptrdiff_t, const NVNbuffer *b){return ((const totk_buffer *)b)->off;}
 NVN(nvnBufferGetSize, size_t, const NVNbuffer *b){return ((const totk_buffer *)b)->size;}
-NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *b,ptrdiff_t off,size_t size){const totk_buffer *v=(const void *)b;if(off<0||(uint64_t)off>v->size||size>v->size-(uint64_t)off)die("invalid NVN buffer flush range");dm_guest_write_prepare((uint8_t *)h_nvnBufferMap(b)+off,size);}
+// shortcut: this zero-copy backend tracks writes only; model noncoherent NVN flushes if it gains separate staging storage.
+NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *b,ptrdiff_t off,size_t size) {
+    const totk_buffer *v=(const void *)b; pool_t *p=v->pool;
+    uint64_t base=v->off<0?UINT64_MAX:(uint64_t)v->off, flush=off<0?UINT64_MAX:(uint64_t)off;
+    if(!p||!p->mem||base>p->size||flush>p->size-base) {
+        uintptr_t caller=(uintptr_t)__builtin_return_address(0);
+        die("invalid NVN buffer flush backing start: buffer=%p magic=%#x pool=%p buffer_offset=%lld buffer_size=%llu pool_size=%llu flush_offset=%lld flush_size=%zu caller=%p",(const void *)b,v->magic,(void *)p,(long long)v->off,(unsigned long long)v->size,(unsigned long long)(p?p->size:0),(long long)off,size,(const void *)caller);
+    }
+    size_t available=(size_t)(p->size-base-flush);
+    if(size>available) {
+        static _Atomic int clipped; int expected=0;
+        if(atomic_compare_exchange_strong(&clipped,&expected,1))
+            LOG("[nvn] clipped flush tail: buffer_size=%llu pool_size=%llu flush_offset=%lld requested=%zu available=%zu main+%#llx",(unsigned long long)v->size,(unsigned long long)p->size,(long long)off,size,available,(unsigned long long)guest_main_caller());
+        size=available;
+    }
+    dm_guest_write_prepare(p->mem+(size_t)(base+flush),size);
+}
 
 // ---------- 描述符池 ----------
 // ---------- Descriptor pools ----------
