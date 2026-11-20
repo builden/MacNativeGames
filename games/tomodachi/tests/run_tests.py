@@ -21,6 +21,7 @@ def main():
         common = ['xcrun', 'clang', '-Iruntime']
         for name, sources, flags in [
             ('compat-patches', ['tests/test_tomodachi_compat_patches.c','runtime/game_patches.c'], []),
+            ('fs-proxy', ['tests/test_tomodachi_fs_proxy.c'], []),
             ('clock', ['tests/test_tomodachi_clock.c','runtime/time_host.c'], ['-framework','CoreFoundation']),
             ('gesture', ['tests/test_tomodachi_gesture.c','runtime/gesture.c'], []),
             ('inline-keyboard', ['tests/test_tomodachi_inline_keyboard.c','runtime/inline_keyboard.c'], ['-framework','CoreFoundation']),

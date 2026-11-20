@@ -5147,7 +5147,13 @@ static __unsafe_unretained NvProg *prog_get(const prog_t *cp) {   // 只在提�
     NvProg *o = [NvProg new];
     for (unsigned i = 0; i < p->nstage; i++) {
         const uint8_t *control=p->sd[i].control;uint32_t length=0,nvn_stage=0;
-        if (!control || !p->sd[i].data) MDIE("null TOTK shader binary");
+        if (!control || !p->sd[i].data) {
+            /* Without a stage id, suppress the whole program through the existing missing-stage path. */
+            o->missing = 0x3f;
+            for (int j = 0; j < 6; j++) o->sh[j] = nil;
+            static int reported; if (reported++ < 8) MLOG("[shader-miss] null shader entry %u/%u ctl=%p data=%#llx serial=%llu; skipping program", i, p->nstage, control, (unsigned long long)p->sd[i].data, (unsigned long long)p->serial);
+            break;
+        }
         memcpy(&length,control+0x704,4);memcpy(&nvn_stage,control+0x714,4);
         if (!length || length>16*1024*1024) MDIE("invalid TOTK shader code length %u",length);
         // Host NVN GPU addresses are CPU addresses (MemoryPoolGetBufferAddress).
@@ -5155,7 +5161,15 @@ static __unsafe_unretained NvProg *prog_get(const prog_t *cp) {   // 只在提�
         CC_SHA256_Update(&ctx,(const void *)(uintptr_t)p->sd[i].data,length);CC_SHA256_Final(md,&ctx);
         char key[65];for(unsigned j=0;j<32;j++)snprintf(key+2*j,3,"%02x",md[j]);
         // TOTK: stage from control+0x714 (0 vertex, 1 fragment, 5 compute); translation answered from the bound state.
-        int st=(int)nvn_stage;if(st!=0&&st!=1&&st!=5)MDIE("TOTK shader %s: unsupported NVN stage %u",key,nvn_stage);
+        int st=(int)nvn_stage;
+        if (st == NVN_SHADER_STAGE_GEOMETRY) {
+            /* shortcut: skip the whole program because Metal has no geometry translation here; replace when one exists. */
+            o->missing |= 1 << st;
+            for (int j = 0; j < 6; j++) o->sh[j] = nil;
+            static int once; if (!once++) MLOG("[shader-miss] NVN geometry shader %s has no Metal translation; skipping its draws", key);
+            break;
+        }
+        if(st!=0&&st!=1&&st!=5)MDIE("TOTK shader %s: unsupported NVN stage %u",key,nvn_stage);
         if (getenv("TOTK_CS_PROBE")) { static int nd; if (nd++ < 6) { char b[4096]; size_t o = 0; const uint8_t *cd = (const uint8_t *)(uintptr_t)p->sd[i].data;
             for (int k = 0x6c0; k < 0x880; k += 4) { uint32_t w; memcpy(&w, control + k, 4); if (w) o += snprintf(b + o, sizeof b - o, " %03x:%x", k, w); }
             o += snprintf(b + o, sizeof b - o, " | code:"); for (int k = 0; k < 0x30; k += 4) { uint32_t w; memcpy(&w, cd + k, 4); o += snprintf(b + o, sizeof b - o, " %x", w); }
@@ -6603,6 +6617,12 @@ static id<MTLTexture> tex_type_view(id<MTLTexture> base, MTLTextureType want) {
     id<MTLTexture> v = [g_type_views objectForKey:base];
     if (v && v.textureType == want) return v;
     if (v) defer_obj_unref(v);   // another type requested: earlier encoded draws may still use the old view
+    /* Metal aborts on incompatible texture-type views; this port only adapts 2D and 2D-array resources. */
+    if (!((base.textureType == MTLTextureType2D && want == MTLTextureType2DArray) ||
+          (base.textureType == MTLTextureType2DArray && want == MTLTextureType2D))) {
+        static int rejected; if (rejected++ < 8) MLOG("[texture-type-view] unsupported %lu -> %lu; leaving source texture bound", (unsigned long)base.textureType, (unsigned long)want);
+        return nil;
+    }
     v = [base newTextureViewWithPixelFormat:base.pixelFormat textureType:want levels:NSMakeRange(0, base.mipmapLevelCount) slices:NSMakeRange(0, 1)];
     if (!v) { RED_ONCE(46, "贴图类型视图建不出（%lu → %lu）", (unsigned long)base.textureType, (unsigned long)want); return nil; }
     [g_type_views setObject:v forKey:base];

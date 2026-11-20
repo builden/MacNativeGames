@@ -66,12 +66,27 @@ def partition_entries(f, offset, bound, magic=b'PFS0', stride=24):
     return entries
 
 
+def xci_partitions(f, size):
+    require(size >= 0x138 and read_at(f, 0x100, 4) == b'HEAD', 'Expected an XCI or NSP (PFS0) game file')
+    root = struct.unpack('<Q', read_at(f, 0x130, 8))[0]
+    require(root <= size - 16, 'Truncated partition header')
+    partitions = hfs(f, root, size - root + 512)
+    bounded = []
+    for name, offset, length in partitions:
+        if offset + length > size:
+            # Some trimmed cards omit the secure partition's final padding sector.
+            require(name == 'secure' and offset < size and offset + length == size + 512,
+                    'Partition entry out of bounds')
+            hfs(f, offset, size - offset)
+            length = size - offset
+        bounded.append((name, offset, length))
+    return bounded
+
+
 def container_entries(f, size):
     if read_at(f, 0, 4) == b'PFS0':
         return 'nsp', partition_entries(f, 0, size)
-    require(size >= 0x138 and read_at(f, 0x100, 4) == b'HEAD', 'Expected an XCI or NSP (PFS0) game file')
-    root = struct.unpack('<Q', read_at(f, 0x130, 8))[0]
-    partitions = hfs(f, root, size - root)
+    partitions = xci_partitions(f, size)
     secure = [e for e in partitions if e[0] == 'secure']
     require(len(secure) == 1, 'Expected one XCI secure partition')
     return 'xci', hfs(f, secure[0][1], secure[0][2])
