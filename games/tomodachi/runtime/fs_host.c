@@ -275,6 +275,13 @@ static unsigned entry_type(int *out, const char *path) {
     *out = S_ISDIR(st.st_mode) ? 0 : 1; return 0;
 }
 
+static unsigned free_space(int64_t *out, const char *path) {
+    (void)path;
+    if (!out) return R_INVALID_ARGUMENT;
+    *out = 256LL << 20;
+    return 0;
+}
+
 /* ---------- directories ---------- */
 typedef struct { char name[769]; uint8_t pad0[3]; int8_t type; uint8_t pad1[3]; int64_t size; } DirectoryEntry;
 _Static_assert(sizeof(DirectoryEntry) == 0x310, "nn::fs::DirectoryEntry");
@@ -343,6 +350,7 @@ void *runtime_fs_host_override(const char *name) {
     static const struct { const char *name; void *fn; } map[] = {
         {"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", open_file}, {"_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", file_size},
         {"_ZN2nn2fs9CloseFileENS0_10FileHandleE", close_file}, {"_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", entry_type},
+        {"_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", free_space},
         {"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", read_file}, {"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE", read_options},
         {"_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", read_exact},
         {"_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", write_file},
