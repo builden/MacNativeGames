@@ -26,16 +26,25 @@ if args.aoc:
     (out/'aoc-config.txt').write_text(f'AOC_PRESENT_MASK {sum(1<<(i-1) for i in present)}\n'+''.join(lines))
     print(json.dumps({'aoc_present':present}));raise SystemExit
 folder=root/f'extracted/{version}/romfs';manifest=json.loads((folder/'index.json').read_text())
-# romfs.bin, or (scripts/extract_mkw.py) romfs.source: the image read in place in the game file, "<offset> <path>"
+# romfs.bin, an NSP image range, or a sorted virtual image backed by files from an extracted RomFS directory.
 if (folder/'romfs.source').is_file():
-    offset,source=(folder/'romfs.source').read_text().rstrip('\n').split(' ',1)
-    assert manifest['status']=='pass' and Path(source).stat().st_size>=int(offset)+manifest['romfs_size']
+    kind,source=(folder/'romfs.source').read_text().rstrip('\n').split(' ',1)
+    if kind=='directory':
+        assert manifest['status']=='pass' and manifest.get('source_type')=='directory' and Path(source).is_dir()
+        cursor=0
+        for item in manifest['files']:
+            assert item['offset']==cursor and item['size']>=0
+            cursor+=item['size']
+        assert cursor==manifest['romfs_size']
+    else:
+        assert kind.isdecimal() and manifest['status']=='pass' and Path(source).stat().st_size>=int(kind)+manifest['romfs_size']
 else:
     assert manifest['status']=='pass' and (folder/'romfs.bin').stat().st_size==manifest['romfs_size']
 strings=bytearray();rows=bytearray()
 for item in manifest['files']:
     name=item['path'].encode()+b'\0';rows.extend(struct.pack('<QQII',item['offset'],item['size'],len(strings),len(name)));strings.extend(name)
 index=struct.pack('<8sQQ',b'TOTKRFS1',len(manifest['files']),24+len(rows))+rows+strings
+assert len(index)<128*1024*1024, 'runtime RomFS index exceeds the 128 MiB limit'
 (folder/'runtime-index.bin').write_bytes(index)
 (out/'romfs-config.txt').write_text(f'ROMFS_IMAGE_SIZE {manifest["romfs_size"]}\nROMFS_IMAGE_SHA256 {manifest["romfs_sha256"]}\nROMFS_INDEX_SHA256 {hashlib.sha256(index).hexdigest()}\n')
 print(json.dumps({'files':len(manifest['files']),'index_bytes':len(index)}))

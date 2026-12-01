@@ -10,7 +10,20 @@ The native runtime renders the animated 3D title screen, main menu, Free Roam an
 python3.14 games/mkw/scripts/build_mkw.py --game "MKW.nsp" [--work MKW_build] [--out "Mario Kart World.app"]
 ```
 
-This writes `Mario Kart World.app` next to the game file. The game file is an NSP of the 1.0.0 game dumped from your own console and decrypted with your own keys (decrypted NCA headers and sections), the form `scripts/extract_mkw.py` reads; `assets/expected-v1.0.0.json` pins its hashes. Decrypting during the build (from an encrypted dump and `prod.keys`) is not supported yet. The build verifies the code and the 23 GB RomFS where they lie in the NSP, rewrites the three code modules (checked against the pinned hashes), builds the runtime, the shader translation chain and the launcher, and packages the app. The NSP goes into the app as an APFS clone (no extra space; the work folder and the app must be on the game file's volume) inside a data bundle that is signed once. Each step is skipped when its verified output is already there, so a stopped build can be started again. It needs Python 3.14, Xcode command line tools and network access for the first build, which fetches opus, libvpx and the .NET 10 SDK (for the shader translator, built once) at pinned versions (`tools/deps`; no Homebrew). System fonts are optional (`--shared-fonts DIR`, or `--firmware DIR --keys prod.keys`): the game uses its own. Saves, the shader cache and the log go to `~/Library/Application Support/MacNativeGames/MKW` and `~/Library/Logs/MacNativeGames/mkw.log`.
+For an extracted game folder containing `exefs/` and `romfs/`, use `--dump`. It reads the RomFS files directly by default,
+so it does not create a second 23 GB image. The source, work folder and app output must be on the same APFS volume so the
+app can clone the game files without duplicating their data blocks:
+
+```sh
+python3.14 games/mkw/scripts/build_mkw.py --dump "/path/to/MKW [ROM]/base"
+```
+
+Use `--dump-romfs image` to keep the packed-image path instead. That writes a roughly 23 GB `romfs.bin` in the work
+folder before the app clones it; the work folder and app output must share a volume, but the source dump may be elsewhere.
+Both dump modes check the ExeFS against the pinned 1.0.0 hashes. An extracted folder has no NCA IVFC tree, so its RomFS
+hash is a local content fingerprint, not proof of the original image.
+
+With `--game`, the input is an NSP of the 1.0.0 game dumped from your own console and decrypted with your own keys (decrypted NCA headers and sections), the form `scripts/extract_mkw.py` reads; `assets/expected-v1.0.0.json` pins its hashes. This path reads the 23 GB RomFS in place inside the NSP. Directly reading an encrypted XCI during the build is not supported yet. With `--dump`, the app bundles APFS clones of the indexed RomFS files instead. The app data bundle is signed once, and each step is skipped when its verified output is already there, so a stopped build can be restarted. It needs Python 3.14, Xcode command line tools and network access for the first build, which fetches opus, libvpx and the .NET 10 SDK (for the shader translator, built once) at pinned versions (`tools/deps`; no Homebrew). System fonts are optional (`--shared-fonts DIR`, or `--firmware DIR --keys prod.keys`): the game uses its own. Saves, the shader cache and the log go to `~/Library/Application Support/MacNativeGames/MKW` and `~/Library/Logs/MacNativeGames/mkw.log`.
 
 ## Memory safety
 

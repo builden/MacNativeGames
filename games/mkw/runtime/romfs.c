@@ -1,4 +1,4 @@
-/* Read-only game RomFS, backed by the player's fully IVFC-verified image. */
+/* Read-only game RomFS, backed by a verified image or an indexed extracted directory. */
 #include "runtime.h"
 #include "totk_ui_lang.h"
 #include "game_data.h"
@@ -37,11 +37,28 @@ static int image_fd=-1;
 static int chunk_fds[MAX_CHUNKS];
 static unsigned nchunks;
 static uint64_t chunk_size;
-/* Image inside another file (Mario Kart World: the RomFS level of the game's decrypted NSP, read in place instead of
-   a 23 GB copy): <romfs folder>/romfs.source holds "<offset> <path>", and the image is the ROMFS_IMAGE_SIZE bytes there. */
+/* romfs.source holds an NSP byte range, or "directory <path>" for files indexed as a virtual image. */
 static uint64_t image_offset;
 static int image_embedded;
+static int image_directory;
+static int directory_entry_at(uint64_t offset,uint64_t *start,uint64_t *size,const char **name) {
+ uint64_t lo=0,hi=file_count;
+ while(lo<hi){uint64_t m=lo+(hi-lo)/2,s,n;memcpy(&s,index_bytes+24+m*24,8);memcpy(&n,index_bytes+32+m*24,8);
+  if(s+n<=offset)lo=m+1;else hi=m;}
+ if(lo==file_count)return 0;uint32_t name_offset;memcpy(start,index_bytes+24+lo*24,8);memcpy(size,index_bytes+32+lo*24,8);
+ memcpy(&name_offset,index_bytes+40+lo*24,4);if(offset<*start||offset-*start>=*size)return 0;
+ *name=(const char *)index_bytes+strings_offset+name_offset;return 1;
+}
+static ssize_t directory_pread(void *buf,size_t n,uint64_t offset) {
+ if(offset>=ROMFS_IMAGE_SIZE)return 0;uint64_t start,size;const char *name;
+ if(!directory_entry_at(offset,&start,&size,&name)){errno=EIO;return -1;}
+ uint64_t within=offset-start;if(n>size-within)n=(size_t)(size-within);
+ int fd=openat(image_fd,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);if(fd<0)return -1;struct stat st;
+ if(fstat(fd,&st)!=0||!S_ISREG(st.st_mode)||(uint64_t)st.st_size!=size){close(fd);errno=EIO;return -1;}
+ ssize_t got=pread(fd,buf,n,(off_t)within);int saved=errno;close(fd);errno=saved;return got;
+}
 static ssize_t src_pread(int fd,void *buf,size_t n,off_t off) {
+ if(image_directory&&fd==image_fd){if(off<0){errno=EINVAL;return -1;}return directory_pread(buf,n,(uint64_t)off);}
  if(image_embedded&&fd==image_fd){if((uint64_t)off>=ROMFS_IMAGE_SIZE)return 0;if(n>ROMFS_IMAGE_SIZE-(uint64_t)off)n=(size_t)(ROMFS_IMAGE_SIZE-(uint64_t)off);
   return pread(fd,buf,n,(off_t)(image_offset+(uint64_t)off));}
  if(!nchunks||fd!=image_fd)return pread(fd,buf,n,off);
@@ -74,7 +91,8 @@ static size_t noverlay,overlay_cap;
 static char **added;       /* RomFS paths of the added files, sorted; added[k] is index file_count + k */
 static size_t nadded;
 static uint32_t handle_ovl[NH]; /* overlay slot + 1 of an open handle, 0 = original */
-static int handle_fd[NH];       /* the handle's open overlay file, when handle_ovl is set */
+static uint32_t handle_dir[NH]; /* original file descriptor held for a directory-backed RomFS */
+static int handle_fd[NH];       /* the handle's open overlay or directory-backed file */
 typedef struct { uint64_t offset,size;uint32_t name,len; } Entry;
 _Static_assert(sizeof(Entry)==24,"index entry layout");
 static Entry entry(uint64_t i) {Entry e;memcpy(&e,index_bytes+24+i*24,24);return e;}
@@ -138,6 +156,38 @@ static void verify_chunks(const char *dir) {
  int out=open(tmp,O_WRONLY|O_CREAT|O_EXCL,0600);
  if(out>=0){ssize_t n=write(out,want,bytes);int ok=n==(ssize_t)bytes&&fsync(out)==0;close(out);if(ok){if(rename(tmp,path)!=0)unlink(tmp);}else unlink(tmp);}
 }
+typedef struct {char magic[16],image_sha256[65],index_sha256[65];uint64_t files;uint8_t metadata_sha256[32];} DirectoryProof;
+static void directory_metadata_hash(uint8_t out[32]) {
+ CC_SHA256_CTX c;CC_SHA256_Init(&c);struct stat root;
+ need(fstat(image_fd,&root)==0&&S_ISDIR(root.st_mode),"RomFS directory stat");
+ uint64_t root_meta[]={ (uint64_t)root.st_dev,(uint64_t)root.st_ino,(uint64_t)root.st_mtimespec.tv_sec,(uint64_t)root.st_mtimespec.tv_nsec,
+  (uint64_t)root.st_ctimespec.tv_sec,(uint64_t)root.st_ctimespec.tv_nsec,(uint64_t)root.st_birthtimespec.tv_sec,(uint64_t)root.st_birthtimespec.tv_nsec };
+ CC_SHA256_Update(&c,root_meta,sizeof(root_meta));
+ for(uint64_t i=0;i<file_count;i++){Entry e=entry(i);const char *name=entry_name(e);struct stat st;
+  need(fstatat(image_fd,name,&st,AT_SYMLINK_NOFOLLOW)==0&&S_ISREG(st.st_mode)&&(uint64_t)st.st_size==e.size,"RomFS directory file stat");
+  uint64_t meta[]={e.offset,e.size,(uint64_t)st.st_dev,(uint64_t)st.st_ino,(uint64_t)st.st_size,
+   (uint64_t)st.st_mtimespec.tv_sec,(uint64_t)st.st_mtimespec.tv_nsec,(uint64_t)st.st_ctimespec.tv_sec,(uint64_t)st.st_ctimespec.tv_nsec,
+   (uint64_t)st.st_birthtimespec.tv_sec,(uint64_t)st.st_birthtimespec.tv_nsec};
+  CC_SHA256_Update(&c,name,(CC_LONG)(strlen(name)+1));CC_SHA256_Update(&c,meta,sizeof(meta));
+ }
+ CC_SHA256_Final(out,&c);
+}
+static void verify_directory(const char *dir) {
+ const char *pdir=getenv("TOTK_ROMFS_PROOF_DIR");if(pdir&&*pdir)dir=pdir;
+ DirectoryProof want={0},saved;memcpy(want.magic,"TOTKRFS-DIR-1",13);memcpy(want.image_sha256,ROMFS_IMAGE_SHA256,65);
+ memcpy(want.index_sha256,ROMFS_INDEX_SHA256,65);want.files=file_count;directory_metadata_hash(want.metadata_sha256);
+ char path[4096],tmp[4096];need(snprintf(path,sizeof(path),"%s/.romfs-verified-directory-v1",dir)<(int)sizeof(path),"RomFS directory proof path");
+ int force=getenv("TOTK_ROMFS_VERIFY")&&!strcmp(getenv("TOTK_ROMFS_VERIFY"),"full");int proof_fd=open(path,O_RDONLY|O_NOFOLLOW);
+ if(proof_fd>=0){struct stat ps;int ok=fstat(proof_fd,&ps)==0&&S_ISREG(ps.st_mode)&&ps.st_size==sizeof(saved)&&read(proof_fd,&saved,sizeof(saved))==sizeof(saved);close(proof_fd);
+  if(ok&&!force&&!memcmp(&saved,&want,sizeof(want))){fprintf(stderr,"[totk] RomFS files unchanged; reused full SHA256 verification record (%llu files)\n",(unsigned long long)file_count);
+   runtime_boot_progress(TOTK_UI("游戏资源校验记录有效","Game data verification record is valid"),ROMFS_IMAGE_SIZE,ROMFS_IMAGE_SIZE);return;}}
+ fprintf(stderr,"[totk] verifying extracted RomFS contents (%llu files, %llu bytes)%s\n",(unsigned long long)file_count,(unsigned long long)ROMFS_IMAGE_SIZE,force?" [forced]":"");
+ runtime_boot_progress(TOTK_UI("校验游戏资源","Verifying game data"),0,ROMFS_IMAGE_SIZE);sha_fd(image_fd,ROMFS_IMAGE_SHA256,ROMFS_IMAGE_SIZE,TOTK_UI("校验游戏资源","Verifying game data"));
+ uint8_t after[32];directory_metadata_hash(after);need(!memcmp(after,want.metadata_sha256,sizeof(after)),"RomFS changed during verification");
+ if(snprintf(tmp,sizeof(tmp),"%s/.romfs-verified-directory-v1.%ld.tmp",dir,(long)getpid())>=(int)sizeof(tmp))return;
+ int out=open(tmp,O_WRONLY|O_CREAT|O_EXCL,0600);if(out>=0){ssize_t n=write(out,&want,sizeof(want));int ok=n==sizeof(want)&&fsync(out)==0;close(out);
+  if(ok){if(rename(tmp,path)!=0)unlink(tmp);}else unlink(tmp);}
+}
 static void open_chunks(const char *dir) {
  uint64_t total=0;
  for(;nchunks<MAX_CHUNKS;nchunks++){char path[4096];need(snprintf(path,sizeof(path),"%s/romfs.bin.%03u",dir,nchunks)<(int)sizeof(path),"RomFS part path");
@@ -150,6 +200,7 @@ static void open_chunks(const char *dir) {
  fprintf(stderr,"[totk] RomFS image in %u parts of %llu bytes\n",nchunks,(unsigned long long)chunk_size);
 }
 static void verify_image(int fd,const char *dir) {
+ if(image_directory){verify_directory(dir);return;}
  if(nchunks){verify_chunks(dir);return;}
  const char *pdir=getenv("TOTK_ROMFS_PROOF_DIR");if(pdir&&*pdir)dir=pdir;
  struct stat before,after;need(fstat(fd,&before)==0&&S_ISREG(before.st_mode),"RomFS image stat");
@@ -272,23 +323,26 @@ void runtime_fs_init(void) {
  need(file_count<1000000&&strings_offset==24+file_count*24&&strings_offset<index_size,"RomFS index layout");
  const char *previous=NULL;
  for(uint64_t i=0;i<file_count;i++){Entry e=entry(i);need(e.offset<=ROMFS_IMAGE_SIZE&&e.size<=ROMFS_IMAGE_SIZE-e.offset,"RomFS file bounds");need(e.name<index_size-strings_offset&&e.len>1&&e.len<=index_size-strings_offset-e.name,"RomFS name bounds");const char *name=entry_name(e);need(name[e.len-1]==0&&strlen(name)==e.len-1&&(!previous||strcmp(previous,name)<0),"RomFS sorted paths");previous=name;}
- /* TOTK_ROMFS_DATA: the folder of the image (romfs.bin or its parts) when it is not the index's: the phone keeps the 17 GB in
-    Documents/GameData (ios/Sources/main.m), so a new build of the app carries only the index and installs in minutes. */
+ /* TOTK_ROMFS_DATA: the folder of romfs.bin or its parts when they are not beside the index. */
  const char *data=getenv("TOTK_ROMFS_DATA");if(!data||!*data)data=dir;
  {char loc[4096];need(snprintf(loc,sizeof(loc),"%s/romfs.source",dir)<(int)sizeof(loc),"RomFS source path");FILE *f=fopen(loc,"r");
-  if(f){unsigned long long off=0;need(fscanf(f,"%llu ",&off)==1&&fgets(path,sizeof(path),f)!=NULL,"RomFS source: <offset> <path>");fclose(f);
+  if(f){char kind[32];need(fscanf(f,"%31s",kind)==1&&fgetc(f)==' '&&fgets(path,sizeof(path),f)!=NULL,"RomFS source marker");fclose(f);
    path[strcspn(path,"\n")]=0;
    /* a relative path is relative to the RomFS folder (the app: its data bundle, scripts/build_mkw.py) */
    if(path[0]!='/'){char rel[4096];need(snprintf(rel,sizeof rel,"%s/%s",dir,path)<(int)sizeof rel,"RomFS source path");memcpy(path,rel,strlen(rel)+1);}
-   image_offset=off;image_embedded=1;image_fd=open(path,O_RDONLY);need(image_fd>=0,"RomFS source file missing (romfs.source)");
-   need(fstat(image_fd,&st)==0&&S_ISREG(st.st_mode)&&(uint64_t)st.st_size>=image_offset&&(uint64_t)st.st_size-image_offset>=ROMFS_IMAGE_SIZE,"RomFS source size");
-   fprintf(stderr,"[totk] RomFS image read in place: %s at %#llx\n",path,off);}}
- if(!image_embedded){
+   if(!strcmp(kind,"directory")){image_fd=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);need(image_fd>=0,"RomFS source directory missing");
+    need(fstat(image_fd,&st)==0&&S_ISDIR(st.st_mode),"RomFS source directory type");image_directory=1;
+    fprintf(stderr,"[totk] RomFS virtual image backed by files in %s\n",path);
+   }else{char *end=NULL;errno=0;unsigned long long off=strtoull(kind,&end,10);need(!errno&&end&&!*end,"RomFS source offset");
+    image_offset=off;image_embedded=1;image_fd=open(path,O_RDONLY);need(image_fd>=0,"RomFS source file missing (romfs.source)");
+    need(fstat(image_fd,&st)==0&&S_ISREG(st.st_mode)&&(uint64_t)st.st_size>=image_offset&&(uint64_t)st.st_size-image_offset>=ROMFS_IMAGE_SIZE,"RomFS source size");
+    fprintf(stderr,"[totk] RomFS image read in place: %s at %#llx\n",path,off);}}}
+ if(!image_embedded&&!image_directory){
  need(snprintf(path,sizeof(path),"%s/romfs.bin",data)<(int)sizeof(path),"RomFS image path");image_fd=open(path,O_RDONLY);
  if(image_fd<0)open_chunks(data);
  else need(fstat(image_fd,&st)==0&&(uint64_t)st.st_size==ROMFS_IMAGE_SIZE,"RomFS image size");}
  verify_image(image_fd,dir);
- if(!nchunks&&getenv("TOTK_ROMFS_MMAP")&&strcmp(getenv("TOTK_ROMFS_MMAP"),"0")){
+ if(!nchunks&&!image_directory&&getenv("TOTK_ROMFS_MMAP")&&strcmp(getenv("TOTK_ROMFS_MMAP"),"0")){
   uint64_t lead=image_offset&(uint64_t)(getpagesize()-1);
   void *mapped=mmap(NULL,(size_t)(ROMFS_IMAGE_SIZE+lead),PROT_READ,MAP_PRIVATE,image_fd,(off_t)(image_offset-lead));
   if(mapped!=MAP_FAILED){image_map=(const uint8_t *)mapped+lead;fprintf(stderr,"[totk] RomFS mmap read path enabled\n");}
@@ -315,17 +369,19 @@ void runtime_fs_log(const char *what,const char *path){fs_log(what,path);}
 unsigned runtime_romfs_open(uint64_t *out,const char *path,int mode) {
  fs_log("rom",path?path:"(null)");
  if(!out||mode!=1)return UNSUPPORTED;const char *p=rom_path(path);if(!p)return NOT_FOUND;uint64_t i=file_index(p);if(i==UINT64_MAX)return NOT_FOUND;
- uint32_t ov=overlay_slot(i);int fd=-1;
+ uint32_t ov=overlay_slot(i),directory=0;int fd=-1;
  if(ov){const Overlay *o=&overlays[ov-1];fd=open(o->path,O_RDONLY|O_CLOEXEC);struct stat st;
   if(fd<0||fstat(fd,&st)!=0||(uint64_t)st.st_size!=o->size||st.st_dev!=o->dev||st.st_ino!=o->ino||st.st_mtimespec.tv_sec!=o->mtime.tv_sec||st.st_mtimespec.tv_nsec!=o->mtime.tv_nsec){
    fprintf(stderr,"[totk] RomFS overlay: %s is missing or changed since the start check\n",o->path);runtime_fail("RomFS overlay file changed while the game ran (restart the game)");}}
- pthread_mutex_lock(&lock);for(unsigned j=1;j<NH;j++)if(!handles[j]){handles[j]=i+1;handle_ovl[j]=ov;handle_fd[j]=fd;*out=0x100000000ULL+j;pthread_mutex_unlock(&lock);return 0;}pthread_mutex_unlock(&lock);runtime_fail("file handle table full");return INVALID;
+ else if(image_directory){Entry e=entry(i);fd=openat(image_fd,entry_name(e),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);struct stat st;
+  need(fd>=0&&fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&(uint64_t)st.st_size==e.size,"indexed RomFS file missing or changed");directory=1;}
+ pthread_mutex_lock(&lock);for(unsigned j=1;j<NH;j++)if(!handles[j]){handles[j]=i+1;handle_ovl[j]=ov;handle_dir[j]=directory;handle_fd[j]=fd;*out=0x100000000ULL+j;pthread_mutex_unlock(&lock);return 0;}pthread_mutex_unlock(&lock);runtime_fail("file handle table full");return INVALID;
 }
 static int handle_entry(uint64_t h,Entry *e) {if(h<=0x100000000ULL||h>=0x100000000ULL+NH)return 0;pthread_mutex_lock(&lock);uint64_t i=handles[h-0x100000000ULL];pthread_mutex_unlock(&lock);if(!i)return 0;*e=i-1<file_count?entry(i-1):(Entry){0};return 1;}   /* an added file's bytes are all in its overlay */
 /* Where an open handle's bytes come from: the overlay file, or the original's range of the image. */
 static void handle_source(uint64_t h,const Entry *e,int *fd,uint64_t *base,uint64_t *size) {
- pthread_mutex_lock(&lock);uint32_t ov=handle_ovl[h-0x100000000ULL];int ofd=handle_fd[h-0x100000000ULL];pthread_mutex_unlock(&lock);
- if(ov){*fd=ofd;*base=0;*size=overlays[ov-1].size;}else{*fd=image_fd;*base=e->offset;*size=e->size;}
+ pthread_mutex_lock(&lock);uint32_t ov=handle_ovl[h-0x100000000ULL],directory=handle_dir[h-0x100000000ULL];int ofd=handle_fd[h-0x100000000ULL];pthread_mutex_unlock(&lock);
+ if(ov||directory){*fd=ofd;*base=0;*size=ov?overlays[ov-1].size:e->size;}else{*fd=image_fd;*base=e->offset;*size=e->size;}
 }
 unsigned runtime_romfs_read(uint64_t *out,uint64_t h,int64_t offset,void *buffer,uint64_t size) {
  Entry e;if(!out||offset<0||!handle_entry(h,&e))return INVALID;int fd;uint64_t base,fsize;handle_source(h,&e,&fd,&base,&fsize);if((uint64_t)offset>fsize||(!buffer&&size))return INVALID;
@@ -348,7 +404,7 @@ unsigned runtime_romfs_read(uint64_t *out,uint64_t h,int64_t offset,void *buffer
  *out=done;return 0;
 }
 unsigned runtime_romfs_size(int64_t *out,uint64_t h) {Entry e;if(!out||!handle_entry(h,&e))return INVALID;int fd;uint64_t base,size;handle_source(h,&e,&fd,&base,&size);*out=(int64_t)size;return 0;}
-void runtime_romfs_close(uint64_t h) {Entry e;if(!handle_entry(h,&e))runtime_fail("close invalid file handle");uint64_t j=h-0x100000000ULL;pthread_mutex_lock(&lock);int fd=handle_ovl[j]?handle_fd[j]:-1;handles[j]=0;handle_ovl[j]=0;handle_fd[j]=-1;pthread_mutex_unlock(&lock);if(fd>=0)close(fd);}
+void runtime_romfs_close(uint64_t h) {Entry e;if(!handle_entry(h,&e))runtime_fail("close invalid file handle");uint64_t j=h-0x100000000ULL;pthread_mutex_lock(&lock);int fd=handle_ovl[j]||handle_dir[j]?handle_fd[j]:-1;handles[j]=0;handle_ovl[j]=handle_dir[j]=0;handle_fd[j]=-1;pthread_mutex_unlock(&lock);if(fd>=0)close(fd);}
 static void list_source(const char *prefix,size_t n,int mode,const char *(*name_at)(uint64_t),uint64_t (*size_at)(uint64_t),uint64_t from,uint64_t to,
                         void (*add)(void *,const char *,int,int64_t),void *ctx,char *last_dir) {
  for(uint64_t i=from;i<to;i++){const char *full=name_at(i);if(strncmp(full,prefix,n))break;const char *rest=full+n,*slash=strchr(rest,'/');

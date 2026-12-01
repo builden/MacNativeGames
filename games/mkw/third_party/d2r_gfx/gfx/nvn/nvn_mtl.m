@@ -5347,8 +5347,10 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) {
           if (wt && atomic_load(&g_cur_frame) >= (uint64_t)wt && nw < 24 && xv_present(R.rt.color[i]->serial)) { nw++; id<MTLTexture> root = ctx; while (root.parentTexture) root = root.parentTexture; id<MTLTexture> base = tex_mtl(R.rt.color[i]);
             MLOG("[win-trace] pass target ser=%llu attachment %p fmt %lu root %p base(tex_mtl) %p fmt %lu frame %llu", (unsigned long long)R.rt.color[i]->serial, (__bridge void *)ctx, (unsigned long)ctx.pixelFormat,
                  (__bridge void *)root, (__bridge void *)base, (unsigned long)base.pixelFormat, (unsigned long long)atomic_load(&g_cur_frame)); } }
-        PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms%lu lv%lu sl%lu %s clear=%g,%g,%g,%g mem=%p", g_stat_pass + 1, i, R.rt.color[i]->serial, (unsigned long)c.texture.pixelFormat,
-           (unsigned long)c.texture.width, (unsigned long)c.texture.height, (unsigned long)c.texture.sampleCount, (unsigned long)c.level, (unsigned long)c.slice,
+        PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms%lu type%lu lv%lu sl%lu dp%lu view=%d:%u+%u %s clear=%g,%g,%g,%g mem=%p", g_stat_pass + 1, i, R.rt.color[i]->serial, (unsigned long)c.texture.pixelFormat,
+           (unsigned long)c.texture.width, (unsigned long)c.texture.height, (unsigned long)c.texture.sampleCount, (unsigned long)c.texture.textureType,
+           (unsigned long)c.level, (unsigned long)c.slice, (unsigned long)c.depthPlane,
+           R.rt.has_cview[i] && R.rt.cview[i].set_layers, (unsigned)R.rt.cview[i].min_layer, (unsigned)R.rt.cview[i].nlayers,
            c.loadAction == MTLLoadActionClear ? "clear" : c.loadAction == MTLLoadActionDontCare ? "dontcare" : "load", R.cc[i].red, R.cc[i].green, R.cc[i].blue, R.cc[i].alpha  , (void *)R.rt.color[i]->mem);
     }
     {   // 深度与模板平面分开记（合一格式 5 字节 = 深度 4 + 模板 1；只挂一项时只记那一项） | Depth and stencil planes are counted separately (combined format 5 bytes = depth 4 + stencil 1; when only one is attached only that one is counted)
@@ -8199,11 +8201,28 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
 }
 // 管线键：当前状态 S + 通道格式（普通通道；合并通道另带 lmap / 特化函数，由 pso_get 填）
 // Pipeline key: current state S + pass formats (normal pass; a merged pass additionally carries lmap / specialized function, filled in by pso_get)
+static int mkw_lut_mrt_blend_redundant(NvShader *fs, const uint32_t cfmt[8]) {
+    // This verified LUT shader writes color(0..7), but runtime reflection omits raster.colors.
+    int mask_ok = fs && (fs->rf.color_mask == 0xff || (!fs->rf.color_mask && !strcmp(fs->key, "1b132b918e8a59e2b83dffef630f0e9958b0c560aa8b0c3b0a6374b8f74c4922-7eb1ab6a97bb_b")));
+    if (!mask_ok || R.rt.n != 8 || S.color.blend_en != 0xfe || S.chmask.mask != 0xffffffffu) return 0;
+    const tex_t *t = R.rt.color[0];
+    if (!t || t->d.target != NVN_TEXTURE_TARGET_3D || t->d.format != NVN_FORMAT_RGBA16F || t->d.width != 32 || t->d.height != 32 || t->d.depth != 32) return 0;
+    for (int i = 0; i < 8; i++) {
+        if (!R.rt.color[i] || R.rt.color[i]->serial != t->serial || cfmt[i] != MTLPixelFormatRGBA16Float) return 0;
+        if (i && (S.blend[i].target != i || S.blend[i].src_rgb != NVN_BLEND_FUNC_SRC_ALPHA || S.blend[i].dst_rgb != NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA ||
+                  S.blend[i].eq_rgb != NVN_BLEND_EQUATION_ADD || S.blend[i].src_a != NVN_BLEND_FUNC_SRC_ALPHA ||
+                  S.blend[i].dst_a != NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA || S.blend[i].eq_a != NVN_BLEND_EQUATION_ADD)) return 0;
+    }
+    return 1;
+}
 static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t cfmt[8], uint32_t dfmt, uint32_t sfmt, uint32_t samples, int lmap) {
     memset(k, 0, sizeof *k);
     k->vs = (__bridge void *)vs; k->fs = (__bridge void *)fs;
     memcpy(k->cfmt, cfmt, sizeof k->cfmt); k->dfmt = dfmt; k->sfmt = sfmt; k->samples = samples;
-    k->blend_en = S.color.blend_en; k->chmask = S.chmask.mask; k->a2c = S.ms.a2c;
+    // Blend bits stay shader-output indexed through lmap, so this applies to merged passes too.
+    int lut_no_blend = mkw_lut_mrt_blend_redundant(fs, cfmt);
+    k->blend_en = S.color.blend_en & (lut_no_blend ? 1u : 0xffu); k->chmask = S.chmask.mask; k->a2c = S.ms.a2c;
+    if (lut_no_blend) { static int once; if (!once++) MLOG("Mario Kart 32^3 RGBA16F LUT: disabled redundant SRC_ALPHA blending for MRT outputs 1-7 (shader=%s reflected-mask=%#x)", fs->key, fs->rf.color_mask); }
     for (int i = 0; i < 8; i++) if (k->cfmt[i] || lmap) k->blend[i] = S.blend[i];
     const nvn_refl *rf = &vs->rf;
     for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 16 && a < S.nattr) { k->attr[a] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }
@@ -13288,6 +13307,17 @@ frz_plain:;
                dw ? dw->count : di->count, dw ? 1 : di->instances, S.color.blend_en, S.chmask.mask, (int)S.ds.dt, (int)S.ds.dw, (int)S.ds.df, (int)S.ds.st,
                (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height, (unsigned long)tw, (unsigned long)th,
                S.has_vp ? S.vp[0][0] : 0, S.has_vp ? S.vp[0][1] : 0, S.has_vp ? S.vp[0][2] : (float)tw, S.has_vp ? S.vp[0][3] : (float)th);
+            int lut3d = 0;
+            for (int i = 0; i < R.rt.n && i < 8; i++) {
+                const tex_t *t = R.rt.color[i];
+                if (t && t->d.target == NVN_TEXTURE_TARGET_3D && t->d.width == 32 && t->d.height == 32 && t->d.depth == 32) lut3d = 1;
+            }
+            if (lut3d) for (int i = 0; i < 8; i++) {
+                const blend_st *b = &S.blend[i];
+                PD("LUT-B %llu out=%d enabled=%u target=%u srcRGB=%u dstRGB=%u eqRGB=%u srcA=%u dstA=%u eqA=%u", g_stat_pass, i,
+                   (unsigned)((S.color.blend_en >> i) & 1), (unsigned)b->target, (unsigned)b->src_rgb, (unsigned)b->dst_rgb,
+                   (unsigned)b->eq_rgb, (unsigned)b->src_a, (unsigned)b->dst_a, (unsigned)b->eq_a);
+            }
         }
     }
     if (rt_range_on() && !rt_range_pr_ro(pr)) g_pass.range_external=1;

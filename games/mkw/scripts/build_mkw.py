@@ -2,6 +2,7 @@
 """Build Mario Kart World.app from your own copy of Mario Kart World 1.0.0 (Switch 2) in one command.
 
     python3.14 scripts/build_mkw.py --game "MKW.nsp" [--work MKW_build] [--out "Mario Kart World.app"]
+    python3.14 scripts/build_mkw.py --dump "/path/to/base" [--dump-romfs directory|image]
                                     [--firmware DIR | --shared-fonts DIR]
 
 The game file is an NSP of Mario Kart World 1.0.0 (0400C3F00006E000) dumped from your own console and decrypted with your
@@ -10,14 +11,13 @@ the build is not supported yet.
 Steps (each is skipped when its verified output is already there, so a stopped run can be started again):
  1. this folder copied into the work folder (<work>/mkw: the scripts write extracted/, rewritten/, analysis/ and build/
     next to themselves) and the Python environment (<work>/venv, from requirements.txt)
- 2. the code (ExeFS) from the game file, verified, and its three modules (main, sdk, subsdk0) rewritten for the Mac, each
-    checked against assets/expected-v1.0.0.json; the RomFS is indexed and verified (all six IVFC levels) where it lies
-    in the NSP: the 23 GB image is never copied
+ 2. the code (ExeFS) is verified and rewritten for the Mac; an NSP RomFS is indexed in place, while a dump's RomFS
+    files are read directly by default (or packed into one image with --dump-romfs image)
  3. the system fonts, when --firmware or --shared-fonts is given (the game runs without them: it carries its own)
  4. the game binary, the shader translation chain (make shader-tools: SPIRV-Cross, the nxnative SM86 frontend and the
     Ampere service, from pinned sources; needs the .NET 10 SDK and network access once), the launcher
- 5. the app: the NSP as a signed data bundle in Contents/Helpers (an APFS clone of your file: no extra space on the same
-    volume; signed once, a few minutes for 23 GB), checked once by macOS
+ 5. the app: the NSP or indexed dump files as a signed data bundle in Contents/Helpers (APFS clones on the same volume;
+    no second copy of the game data; signed once), checked once by macOS
 
 There is no startup shader set: each shader is translated the first time the game draws it (a short stutter), then
 cached. Everything this writes stays in the work folder, which Git ignores: it holds game data, so never share or commit
@@ -25,6 +25,7 @@ it. The app keeps saves, the shader cache and its log in ~/Library/Application S
 ~/Library/Logs/MacNativeGames/mkw.log; the build never touches them.
 """
 import argparse
+from import_dump import import_exefs
 from mkw_artifact_paths import outside_source
 import concurrent.futures
 import ctypes
@@ -34,6 +35,7 @@ import json
 import os
 import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -119,11 +121,13 @@ def clonefile(src, dst):
     return _libc.clonefile(os.fsencode(src), os.fsencode(dst), 0) == 0
 
 
-def clone(src, dst):
+def clone(src, dst, required=False):
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() or dst.is_symlink():
         dst.unlink()
     if not clonefile(src, dst):
+        if required:
+            raise BuildError(f'APFS clone failed for {src}; keep the dump, work folder and app on the same APFS volume')
         shutil.copy2(src, dst)
 
 
@@ -177,6 +181,99 @@ def check_game(game):
             raise BuildError(f'{game}: expected the game NSP (PFS0)')
 
 
+IGNORED_ROMFS_FILES = {'.DS_Store', '.listing'}
+
+
+def directory_files(source):
+    """Return safe, bytewise path-sorted regular files and their metadata fingerprint."""
+    source = Path(source)
+    if source.is_symlink():
+        raise BuildError(f'{source}: RomFS source must not be a symlink')
+    source = source.resolve(strict=True)
+    if not source.is_dir():
+        raise BuildError(f'{source}: RomFS source must be a real directory')
+    files = []
+    for parent, dirs, names in os.walk(source, followlinks=False):
+        dirs.sort()
+        for name in dirs:
+            if (Path(parent) / name).is_symlink():
+                raise BuildError(f'{Path(parent) / name}: symlinks are not supported in the extracted RomFS')
+        for name in names:
+            if name in IGNORED_ROMFS_FILES:
+                continue
+            path = Path(parent) / name
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise BuildError(f'{path}: extracted RomFS entries must be regular files')
+            rel = path.relative_to(source).as_posix()
+            try:
+                encoded = rel.encode('utf-8')
+            except UnicodeEncodeError as error:
+                raise BuildError(f'{path}: RomFS paths must be valid UTF-8') from error
+            if (not rel or rel.startswith('/') or '\\' in rel or '\0' in rel or len(encoded) >= 4096
+                    or any(part in ('', '.', '..') for part in rel.split('/'))):
+                raise BuildError(f'{path}: unsafe or overlong RomFS path')
+            files.append((rel, path, st))
+    files.sort(key=lambda item: item[0])
+    if not files or len(files) >= 1_000_000:
+        raise BuildError(f'{source}: unsupported RomFS file count ({len(files)})')
+    fingerprint = hashlib.sha256()
+    for rel, _, st in files:
+        fingerprint.update(rel.encode('utf-8') + b'\0')
+        fingerprint.update(f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\n'.encode())
+    return files, fingerprint.hexdigest()
+
+
+def index_romfs_directory(source, output):
+    """Index and hash an extracted RomFS without writing a second 23 GB image."""
+    source = Path(source)
+    if source.is_symlink():
+        raise BuildError(f'{source}: RomFS source must not be a symlink')
+    source = source.resolve(strict=True)
+    files, fingerprint = directory_files(source)
+    digest, records, offset = hashlib.sha256(), [], 0
+    for rel, path, before in files:
+        with path.open('rb') as stream:
+            opened = os.fstat(stream.fileno())
+            identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+            if identity(opened) != identity(before):
+                raise BuildError(f'{path}: RomFS changed while it was being indexed')
+            while chunk := stream.read(8 << 20):
+                digest.update(chunk)
+            if identity(os.fstat(stream.fileno())) != identity(before):
+                raise BuildError(f'{path}: RomFS changed while it was being indexed')
+        records.append(dict(path=rel, offset=offset, size=before.st_size))
+        offset += before.st_size
+    if directory_files(source)[1] != fingerprint:
+        raise BuildError(f'{source}: RomFS directory changed while it was being indexed')
+    output.mkdir(parents=True, exist_ok=True)
+    report = dict(status='pass', source=str(source), source_type='directory', source_fingerprint=fingerprint,
+                  romfs_size=offset, romfs_sha256=digest.hexdigest(), files=records,
+                  integrity='sorted file contents hashed locally; original RomFS IVFC is unavailable')
+    (output / 'index.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+    (output / 'romfs.source').write_text(f'directory {source}\n')
+    return report
+
+
+def clone_indexed_romfs(source, destination, manifest):
+    """Clone only indexed game files, excluding dump metadata and adjacent emulator files."""
+    files, fingerprint = directory_files(source)
+    if fingerprint != manifest['source_fingerprint']:
+        raise BuildError(f'{source}: extracted RomFS changed after indexing; restart the build')
+    for item in manifest['files']:
+        src = Path(source) / item['path']
+        before = src.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_size != item['size']:
+            raise BuildError(f'{src}: indexed RomFS file changed before packaging')
+        clone(src, destination / item['path'], required=True)
+        after = src.lstat()
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise BuildError(f'{src}: RomFS changed while the app data was being packaged')
+    if directory_files(source)[1] != fingerprint:
+        raise BuildError(f'{source}: RomFS directory changed while the app data was being packaged')
+
+
 def prepare_work(work, python, logs):
     """<work>/mkw: this folder with the generated files inside it. Files are compared by content and a changed file gets
     the time of this copy, so make rebuilds what changed even when the checkout is older than the last build's objects."""
@@ -201,23 +298,29 @@ def prepare_work(work, python, logs):
 
 # ---- 2. code and the RomFS index ----
 def romfs_valid(romfs, game):
-    """extract_mkw.py finished for this game file: index.json verified, romfs.source naming this NSP."""
+    """Check the cached NSP index or an extracted directory's cheap filesystem fingerprint."""
     try:
         index = json.loads((romfs / 'index.json').read_text())
-        offset, path = (romfs / 'romfs.source').read_text().strip().split(' ', 1)
+        kind, path = (romfs / 'romfs.source').read_text().strip().split(' ', 1)
+        if game.is_dir():
+            source = (game / 'romfs').resolve(strict=True)
+            return (kind == 'directory' and Path(path) == source and index.get('status') == 'pass'
+                    and index.get('source_type') == 'directory'
+                    and index.get('source_fingerprint') == directory_files(source)[1]
+                    and index.get('romfs_size') == sum(item['size'] for item in index['files']))
         return (index.get('status') == 'pass' and index.get('romfs_sha256') == EXPECTED['romfs']['sha256']
                 and index.get('romfs_size') == EXPECTED['romfs']['size'] and Path(path) == game)
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError, BuildError):
         return False
 
 
-def step_code(tree, game, logs, dump=None):
+def step_code(tree, game, logs, dump=None, dump_romfs='directory'):
     py = tree / '.venv/bin/python'
     exefs, romfs = tree / f'extracted/{VERSION}/exefs', tree / f'extracted/{VERSION}/romfs'
     want = EXPECTED['exefs_sha256']
     exefs_ok = all((exefs / n).is_file() and sha256(exefs / n) == h for n, h in want.items())
     if dump:
-        game = step_code_dump(tree, dump, logs)
+        game = step_code_dump(tree, dump, logs, dump_romfs)
     elif not exefs_ok or not romfs_valid(romfs, game):
         say('2. code and data: the ExeFS and the RomFS index from the NSP, verified in place (a few minutes: 23 GB are hashed)')
         for d in (exefs, romfs):
@@ -250,15 +353,11 @@ def step_code(tree, game, logs, dump=None):
     text = json.dumps(report, indent=2) + '\n'
     if not path.is_file() or path.read_text() != text:
         path.write_text(text)
-    return game   # with --dump: the packed RomFS image, which the app carries in place of the NSP
+    return game   # with --dump: the extracted directory or packed image carried in the app data bundle
 
 
-def step_code_dump(tree, dump, logs):
-    """--dump: a dumped game folder (exefs/ and romfs/, as Switch 2 dumpers write it) instead of the NSP. Its ExeFS is checked
-    against the pinned hashes as usual. Its RomFS has no NCA and no IVFC tree, so it is packed into romfs.bin by the
-    Switch 2 dump importer (scripts/import_dump.py, a copy of games/totk's, see tools/SOURCE_NOTES.md: the files one after another, 16-byte aligned, sorted by
-    path); that image's SHA-256 is its own, not the NSP's pinned one, and the runtime checks the image against it.
-    romfs.source then names the image at offset 0, so the rest of the build and the app treat it as the game file."""
+def step_code_dump(tree, dump, logs, dump_romfs='directory'):
+    """Import a dumped game's ExeFS and either index its RomFS files in place or pack them into one image."""
     py = tree / '.venv/bin/python'
     extracted = tree / f'extracted/{VERSION}'
     exefs, romfs = extracted / 'exefs', extracted / 'romfs'
@@ -269,28 +368,48 @@ def step_code_dump(tree, dump, logs):
             index = json.loads((romfs / 'index.json').read_text())
         except (OSError, ValueError):
             return False
+        if dump_romfs == 'directory':
+            source = (dump / 'romfs').resolve()
+            try:
+                fingerprint = directory_files(source)[1]
+            except (OSError, BuildError):
+                return False
+            return (index.get('status') == 'pass' and index.get('source') == str(source)
+                    and index.get('source_type') == 'directory' and index.get('source_fingerprint') == fingerprint
+                    and not image.exists()
+                    and all((exefs / n).is_file() and sha256(exefs / n) == h for n, h in want.items()))
         return (index.get('status') == 'pass' and index.get('source') == str(dump / 'romfs') and image.is_file()
                 and image.stat().st_size == index.get('romfs_size')
                 and all((exefs / n).is_file() and sha256(exefs / n) == h for n, h in want.items()))
     if not imported():
-        say('2. code and data: the ExeFS and the RomFS packed from the dump folder (a while: 23 GB are copied and hashed)')
+        if dump_romfs == 'directory':
+            say('2. code and data: indexing and hashing the extracted RomFS files (about 22 GB are read, not copied)')
+        else:
+            say('2. code and data: the ExeFS and the RomFS packed from the dump folder (about 23 GB are copied and hashed)')
         for d in (exefs, romfs, extracted / 'extraction-manifest.json'):
             if d.is_dir():
                 shutil.rmtree(d)
             elif d.exists():
                 d.unlink()
-        view = tree / 'build/dump-view'   # import_dump.py takes <dump>/base/{exefs,romfs}
-        if view.exists() or view.is_symlink():
-            remove_tree(view)
-        view.mkdir(parents=True)
-        (view / 'base').symlink_to(dump)
-        run([py, 'scripts/import_dump.py', view, '--output', extracted],
-            logs / 'import-dump.log', cwd=tree)
-        index = json.loads((romfs / 'index.json').read_text())
-        index['source'] = str(dump / 'romfs')   # the real folder, not the view
-        (romfs / 'index.json').write_text(json.dumps(index) + '\n')
-    (romfs / 'romfs.source').write_text(f'0 {image}\n')
-    return image
+        if dump_romfs == 'directory':
+            try:
+                import_exefs(dump / 'exefs', extracted)
+            except SystemExit as error:
+                raise BuildError(str(error)) from error
+            index_romfs_directory(dump / 'romfs', romfs)
+        else:
+            view = tree / 'build/dump-view'   # import_dump.py takes <dump>/base/{exefs,romfs}
+            if view.exists() or view.is_symlink():
+                remove_tree(view)
+            view.mkdir(parents=True)
+            (view / 'base').symlink_to(dump)
+            run([py, 'scripts/import_dump.py', view, '--output', extracted],
+                logs / 'import-dump.log', cwd=tree)
+            index = json.loads((romfs / 'index.json').read_text())
+            index['source'] = str(dump / 'romfs')   # the real folder, not the view
+            (romfs / 'index.json').write_text(json.dumps(index) + '\n')
+            (romfs / 'romfs.source').write_text(f'0 {image}\n')
+    return dump if dump_romfs == 'directory' else image
 
 
 # ---- 3. system fonts (optional) ----
@@ -349,23 +468,34 @@ def step_binary(tree, logs, have_fonts):
 
 # ---- 5. the app ----
 def data_bundle(tree, game, logs):
-    """The game's NSP as a bundle of its own, signed once and kept in the work folder (build/data-bundles): the app
-    carries a clone of it in Contents/Helpers and its seal records only the bundle's signature, so a packaging does not
-    hash 23 GB again. The runtime reads the RomFS in place from it (romfs.source) and checks it itself."""
+    """Keep signed game data in a reusable bundle; directory dumps carry only their indexed files."""
     bundle = tree / 'build/data-bundles/GameData-mkw.bundle'
     stamp = bundle.with_name(bundle.name + '.json')
-    st = game.stat()
-    want = dict(format=1, size=st.st_size, mtime_ns=st.st_mtime_ns, romfs_sha256=EXPECTED['romfs']['sha256'])
+    romfs = tree / f'extracted/{VERSION}/romfs'
+    manifest = json.loads((romfs / 'index.json').read_text())
+    index_hash = sha256(romfs / 'runtime-index.bin')
+    if game.is_dir():
+        want = dict(format=2, source='directory', size=manifest['romfs_size'],
+                    romfs_sha256=manifest['romfs_sha256'], source_fingerprint=manifest['source_fingerprint'],
+                    index_sha256=index_hash)
+    else:
+        st = game.stat()
+        want = dict(format=1, source='image' if game.name == 'romfs.bin' else 'nsp',
+                    size=st.st_size, mtime_ns=st.st_mtime_ns,
+                    romfs_sha256=manifest['romfs_sha256'], index_sha256=index_hash)
     try:
         if (bundle / 'Contents/_CodeSignature/CodeResources').is_file() and json.loads(stamp.read_text()) == want:
             return bundle
     except (OSError, ValueError):
         pass
-    say('5. app: signing the game data once (23 GB: a few minutes; later builds reuse it)')
+    say('5. app: signing the game data once (later builds reuse it)')
     tmp = bundle.with_name(bundle.name + '.partial')
     if tmp.exists():
         shutil.rmtree(tmp)
-    clone(game, tmp / 'Contents/Resources/game.nsp')
+    if game.is_dir():
+        clone_indexed_romfs(game / 'romfs', tmp / 'Contents/Resources/romfs', manifest)
+    else:
+        clone(game, tmp / 'Contents/Resources/game.nsp')
     (tmp / 'Contents/Info.plist').write_bytes(plistlib.dumps(dict(
         CFBundleIdentifier=f'{BUNDLE_ID}.data', CFBundleName='Game data', CFBundlePackageType='BNDL',
         CFBundleShortVersionString=EXPECTED['display_version'], CFBundleVersion='1')))
@@ -384,17 +514,21 @@ def app_seal_valid(app):
 
 
 def keep_game_data(new, old):
-    """When the installed app carries the same signed game data (same signature, Info.plist and image size), move its
-    data bundle into the new app in place of the fresh clone: the image keeps its inode and times, so the runtime's
-    RomFS check (keyed by them) still matches and the first start does not hash the image again."""
+    """Reuse a byte-identical signed game-data bundle when replacing the app."""
     image = 'Contents/Resources/game.nsp'
+    directory = 'Contents/Resources/romfs'
     kept = False
     for bundle in sorted((new / 'Contents/Helpers').glob('GameData-*.bundle')):
         before = old / 'Contents/Helpers' / bundle.name
         if not all((before / rel).is_file() and (before / rel).read_bytes() == (bundle / rel).read_bytes()
                    for rel in ('Contents/_CodeSignature/CodeResources', 'Contents/Info.plist')):
             continue
-        if not (before / image).is_file() or (before / image).stat().st_size != (bundle / image).stat().st_size:
+        before_image, bundle_image = before / image, bundle / image
+        before_dir, bundle_dir = before / directory, bundle / directory
+        if before_image.is_file() and bundle_image.is_file():
+            if before_image.stat().st_size != bundle_image.stat().st_size:
+                continue
+        elif not (before_dir.is_dir() and bundle_dir.is_dir()):
             continue
         fresh = new.with_name(f'{new.name}.{bundle.name}.fresh')
         if fresh.exists():
@@ -460,9 +594,15 @@ def step_app(tree, game, out, logs, have_fonts):
     bundle = data_bundle(tree, game, logs)   # after the copies above: signing it is slow
     copy_tree(bundle, tmp / 'Contents/Helpers' / bundle.name)
     romfs_dir = res / f'extracted/{VERSION}/romfs'
-    offset = (tree / f'extracted/{VERSION}/romfs/romfs.source').read_text().split(' ', 1)[0]
-    rel = os.path.relpath(tmp / 'Contents/Helpers' / bundle.name / 'Contents/Resources/game.nsp', romfs_dir)
-    (romfs_dir / 'romfs.source').write_text(f'{offset} {rel}\n')   # runtime/romfs.c: relative to the RomFS folder
+    kind = (tree / f'extracted/{VERSION}/romfs/romfs.source').read_text().split(' ', 1)[0]
+    data_root = tmp / 'Contents/Helpers' / bundle.name / 'Contents/Resources'
+    if kind == 'directory':
+        rel = os.path.relpath(data_root / 'romfs', romfs_dir)
+        source = f'directory {rel}'
+    else:
+        rel = os.path.relpath(data_root / 'game.nsp', romfs_dir)
+        source = f'{kind} {rel}'
+    (romfs_dir / 'romfs.source').write_text(source + '\n')   # runtime/romfs.c: relative to the RomFS folder
     clone(tree / 'build/app-launcher', tmp / f'Contents/MacOS/{EXECUTABLE}')
     info = dict(CFBundleDevelopmentRegion='en', CFBundleExecutable=EXECUTABLE, CFBundleIdentifier=BUNDLE_ID, CFBundleName=APP_NAME,
                 CFBundleDisplayName=APP_NAME, CFBundlePackageType='APPL', CFBundleShortVersionString=EXPECTED['display_version'],
@@ -494,7 +634,9 @@ def main(argv):
     source = ap.add_mutually_exclusive_group(required=True)
     source.add_argument('--game', type=Path, help='your Mario Kart World 1.0.0 NSP, decrypted with your own keys')
     source.add_argument('--dump', type=Path, help='or your dumped 1.0.0 game folder (exefs/ and romfs/); --work and the app '
-                        'must then be on one volume (the packed 23 GB RomFS image is cloned into the app)')
+                        'must be on the same APFS volume for direct directory reads')
+    ap.add_argument('--dump-romfs', choices=('directory', 'image'), default='directory',
+                    help='RomFS storage for --dump: read files directly (default), or pack one image')
     ap.add_argument('--work', type=Path, help='work folder (default: MKW_build next to the game file)')
     ap.add_argument('--out', type=Path, help='the app to write (default: next to the game file)')
     ap.add_argument('--keys', type=Path, help='prod.keys: only needed with --firmware')
@@ -509,6 +651,8 @@ def main(argv):
             raise BuildError(f'{dump}: expected a dumped game folder with exefs/ (main.npdm) and romfs/')
         game, home = None, dump
     else:
+        if a.dump_romfs != 'directory':
+            raise BuildError('--dump-romfs applies only with --dump')
         game = a.game.expanduser().resolve()
         if not game.is_file():
             raise BuildError(f'no such file: {game}')
@@ -523,16 +667,19 @@ def main(argv):
     pinned_deps(*DEPS)
     work.mkdir(parents=True, exist_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
-    data_dev = os.stat(work).st_dev if dump else os.stat(game).st_dev   # --dump: the image is packed into the work folder
+    data_dev = (os.stat(work).st_dev if a.dump_romfs == 'image' else os.stat(dump).st_dev) if dump else os.stat(game).st_dev
     if os.stat(work).st_dev != data_dev or os.stat(out.parent).st_dev != data_dev:
-        raise BuildError('the work folder and the app must be on the same volume as the game data (the app clones the 23 GB image)')
+        if dump and a.dump_romfs == 'image':
+            raise BuildError('the work folder and app output must be on the same volume for the packed RomFS image')
+        raise BuildError('the work folder and app must be on the same volume as the directly read game data')
     logs = work / 'logs/build'
-    need = 30 if dump and not (work / f'mkw/extracted/{VERSION}/romfs/romfs.bin').is_file() else 6
+    need = 30 if dump and a.dump_romfs == 'image' and not (work / f'mkw/extracted/{VERSION}/romfs/romfs.bin').is_file() else 6
     if shutil.disk_usage(work).free / 2**30 < need:
-        raise BuildError(f'needs about {need} GB free for the work folder' + (' (the packed RomFS image is 23 GB)' if dump else ' (the NSP itself is cloned, not copied)'))
+        reason = ' (the packed 23 GB RomFS image)' if dump and a.dump_romfs == 'image' else ''
+        raise BuildError(f'needs about {need} GB free for the work folder{reason}')
     say(f'{APP_NAME} {EXPECTED["display_version"]}; work folder {work}')
     tree = prepare_work(work, sys.executable, logs)
-    game = step_code(tree, game, logs, dump=dump)
+    game = step_code(tree, game, logs, dump=dump, dump_romfs=a.dump_romfs)
     have_fonts = step_fonts(tree, logs, keys=keys, firmware=a.firmware and a.firmware.expanduser().resolve(),
                             shared_fonts=a.shared_fonts and a.shared_fonts.expanduser().resolve())
     step_binary(tree, logs, have_fonts)
@@ -544,7 +691,7 @@ def main(argv):
     if r.returncode:
         raise BuildError(f'the app does not start: {(r.stdout + r.stderr).strip()}')
     say(f'done in {(time.time() - t0) / 60:.0f} min: {out}')
-    say('Open it from Finder. The first start verifies the game data (23 GB). There is no startup shader set yet: each '
+    say('Open it from Finder. The first start verifies all game data. There is no startup shader set yet: each '
         'shader is translated the first time the game uses it (a short stutter) and cached for later starts. Saves, the '
         f'shader cache and the log go to ~/Library/Application Support/MacNativeGames/{DATA_FOLDER} and '
         '~/Library/Logs/MacNativeGames/mkw.log.')

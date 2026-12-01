@@ -262,8 +262,7 @@ int main(int argc, char **argv) {
            folder the build put it in (Info.plist MNGGameDataFolder, e.g. on another disk), and <data>/GameData; with none
            holding it, the player is asked. An app with its own image uses that. */
         NSFileManager *files = NSFileManager.defaultManager;
-        /* Mario Kart World: the RomFS is read in place from the game's NSP (romfs.source: offset and path, here the copy in
-           the app's data bundle, scripts/build_mkw.py), so there is no romfs.bin. */
+        /* Mario Kart World: romfs.source names an NSP range, a packed dump image, or a directory of extracted files. */
         if (![files fileExistsAtPath:@"extracted/" TOTK_GAME_DIR "/romfs/romfs.bin"] && ![files fileExistsAtPath:@"extracted/" TOTK_GAME_DIR "/romfs/romfs.source"]) {
             NSString *pins = [NSString stringWithContentsOfFile:@"build/game-data/" TOTK_GAME_DIR "/romfs-config.txt" encoding:NSUTF8StringEncoding error:nil];
             unsigned long long size = 0; NSString *sha = @"";
