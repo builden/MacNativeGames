@@ -4,6 +4,7 @@
 #include "../games/totk/runtime/frontend.m"
 #include "../games/totk/runtime/input.c"
 #include "../games/totk/third_party/d2r_gfx/gfx/nvn/fps_overlay.h"
+#include "../games/totk/third_party/d2r_gfx/gfx/nvn/mfx_target.h"
 #include <assert.h>
 
 /* The probe's game window: real (AppKit lays it out, draws it and routes the probe's events), never seen (user 2026-11-03:
@@ -19,9 +20,11 @@ int mfx_latch(void);
 void mfxup_set(int on);
 void mfxup_output_set(int on);
 int mfxup_output_enabled(void);
+int mfxup_enabled(void);
 void settings_test_output_init(void);
 void settings_test_output_size(unsigned w, unsigned h);
 void settings_test_output_4k(int on);
+void settings_test_output_cap(unsigned w, unsigned h);
 void settings_test_aspect_init(double view);
 void settings_test_aspect_frame(void);
 #ifdef GAME_BOTW190
@@ -29,10 +32,12 @@ void settings_test_fov_refused(int refused); void settings_test_fov_init(void); 
 static uint32_t float_bits(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
 #endif
 
+static uint32_t fakeMfxTarget = 0xffffffffu;   /* the fixed MetalFX output size flag (game_patches_v143.c picture_4k_to_5k_set), 0xffffffff: never set */
 void dm_gfx_set_flag(const char *name, int value) {
     if (!strcmp(name, "mfx_interp")) mfx_set(value);
     else if (!strcmp(name, "mfx_output")) mfxup_output_set(value);
     else if (!strcmp(name, "mfx_upscale")) mfxup_set(value);
+    else if (!strcmp(name, "mfx_target")) fakeMfxTarget = (uint32_t)value;
     else abort();
 }
 /* gfx/nvn/totk_ssao.h's row calls (PR #1316): whether this run patched the AO shaders, and the level last set. */
@@ -91,6 +96,11 @@ int runtime_gamepad_battery_percent(void) { return -1; }
 static int fakePadBackground;
 int runtime_gamepad_background_enabled(void) { return fakePadBackground; }
 void runtime_gamepad_background_set(int on) { fakePadBackground = !!on; }
+static RuntimeDSUSettings fakeDSU = {.endpoint="127.0.0.1:26760"};
+static RuntimeDSUStatus fakeDSUStatus;
+void runtime_dsu_settings(RuntimeDSUSettings *out) { *out=fakeDSU; }
+void runtime_dsu_status(RuntimeDSUStatus *out) { *out=fakeDSUStatus; }
+int runtime_dsu_apply(const RuntimeDSUSettings *settings) { fakeDSU=*settings; return 0; }
 int runtime_gamepad_battery_left_percent(void) { return -1; }
 int runtime_mouse_set(int on) { return fakeMouse = !!on; }
 int runtime_mouse_enabled(void) { return fakeMouse; }
@@ -124,6 +134,9 @@ int vr_snap_ms(void) { return 0; }
 void vr_set_snap_ms(int ms) { (void)ms; }
 void vr_set_mirror_mode(int on) { (void)on; }
 void vr_set_offset_cm(int axis, int cm) { (void)axis; (void)cm; }
+#if !defined(TOTK_GAME_V143) && !defined(GAME_BOTW)   /* 1.2.1 has no camera hook (1.4.3's and Breath of the Wild's are their own) */
+int runtime_camera_distance_available(void) { return 0; }
+#endif
 void runtime_mouse_set_hook(void (*hook)(void)) { (void)hook; }
 void runtime_mouse_move(double dx, double dy) { (void)dx; (void)dy; }
 void runtime_mouse_button(int button, int down) { (void)button; (void)down; }
@@ -270,6 +283,20 @@ static TOTKSettingRow *row(NSString *title) {
     fprintf(stderr, "no row %s\n", title.UTF8String); abort();
 }
 static NSPopUpButton *menu(NSString *title) { return (NSPopUpButton *)row(title).control; }
+static void footer_spacing_probe(void) {
+    NSUInteger counts[SETTINGS_PAGES] = {0};
+    for (TOTKSettingRow *r in settingsPanel.allRows) counts[r.page]++;
+    NSInteger previous = settingsPanel.page, longest = SETTINGS_PAGE_DISPLAY;
+    for (NSInteger p = 0; p < SETTINGS_PAGES; p++)
+        if (counts[p] > counts[longest]) longest = p;
+    [settingsPanel selectPage:longest]; tick();
+    NSView *band = settingsPanel.rows.lastObject.control.superview;
+    NSRect lastBand = [band convertRect:band.bounds toView:settingsPanel];
+    NSRect version = settingsPanel.versionLabel.frame;
+    assert(NSMinX(version) <= 20 && NSMinY(version) >= 6 &&
+           NSMaxY(version) <= NSMinY(lastBand) - 6 && NSMinY(lastBand) - NSMaxY(version) <= 14);
+    [settingsPanel selectPage:previous]; tick();
+}
 static void pick(NSString *title, NSString *choice) {
     NSPopUpButton *p = menu(title);
     assert(p.enabled && [p indexOfItemWithTitle:choice] >= 0);
@@ -332,29 +359,52 @@ static BOOL titled(NSButton *b, NSString *text) {
     fprintf(stderr, "box shows %s, expected %s\n", b.title.UTF8String, text.UTF8String); return NO;
 }
 static BOOL switched(NSString *title) { [settingsPanel.timer fire]; return ((NSSwitch *)row(title).control).state == NSControlStateValueOn; }
+/* The Display page's Resolution and Upscale to (settings_stops: a slider, or a pop-up when there is one choice): what it
+   shows, and a pick as the mouse makes it (released on that stop). A Resolution or MetalFX pick makes the rows again
+   through the main queue (the target's stops change), so each pick waits for that. */
+static NSString *showing(NSString *title) {
+    [settingsPanel.timer fire]; TOTKSettingRow *r = row(title);
+    return r.stops ? r.valueLabel.stringValue : ((NSPopUpButton *)r.control).titleOfSelectedItem;
+}
+static void stopped(NSString *title, NSString *choice) {
+    NSString *now = showing(title);
+    if (![now isEqualToString:choice]) { fprintf(stderr, "%s shows %s, expected %s\n", title.UTF8String, now.UTF8String, choice.UTF8String); abort(); }
+}
+static void slide(NSString *title, NSString *choice) {
+    TOTKSettingRow *r = row(title); NSUInteger i = [r.choices indexOfObject:choice];
+    if (i == NSNotFound || !r.control.enabled) { fprintf(stderr, "%s: no stop %s (or greyed out)\n", title.UTF8String, choice.UTF8String); abort(); }
+    if (r.stops) ((NSSlider *)r.control).integerValue = (NSInteger)i; else [(NSPopUpButton *)r.control selectItemAtIndex:(NSInteger)i];
+    [r changed:r.control]; tick(); settings_test_aspect_frame();
+}
+static void metalfx(BOOL on) { flip(@"MetalFX", on); tick(); }
+static BOOL greyed(NSString *title) { [settingsPanel.timer fire]; return !row(title).control.enabled; }
+static uint32_t target_file(void) {   /* graphics-mfx-target.txt as the next start reads it: 0 window, else w << 16 | h */
+    char word[32]; if (!runtime_setting_word("graphics-mfx-target.txt", word, sizeof word)) return 0xfffffffeu;
+    unsigned w, h; if (!strcmp(word, "window\n")) return 0;
+    return sscanf(word, "%ux%u", &w, &h) == 2 ? mfx_target_pack(w, h) : 0xfffffffdu;
+}
 
 static void persistence_probe(const char *action) {
 #ifdef GAME_BOTW190
-    const int outputMode = OUTPUT_MODE_METALFX;   /* 1.9.0 has no native 2K canvas mode. */
-    NSString *outputChoice = @"1080p + MetalFX upscaling";
+    const int outputMode = OUTPUT_MODE_METALFX;   /* 1.9.0 has no native 2K canvas mode here: 1080p with MetalFX on. */
 #else
     const int outputMode = OUTPUT_MODE_NATIVE;
-    NSString *outputChoice = @"2K (2560×1440)";
 #endif
     window = probe_window();
     window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
     if (!strcmp(action, "save")) {
         settings_test_output_init(); settings_test_aspect_init(16.0 / 9); settings_show(1);
         pick(@"Overlay", @"FPS + playtime"); pick(@"Frame interpolation", @"40+40");
-        pick(@"Resolution", outputChoice); pick(@"Aspect ratio", @"21:9"); pick(@"Edge smoothing", @"MetalFX");
-#ifdef TOTK_GAME_V143
+        if (outputMode == OUTPUT_MODE_METALFX) metalfx(YES); else slide(@"Resolution", @"2K (2560×1440)");
+        pick(@"Aspect ratio", @"21:9"); pick(@"Edge smoothing", @"MetalFX");
+#if defined(TOTK_GAME_V143) || defined(GAME_BOTW190)   /* 1.4.3's anti-aliasing rows on both */
         pick(@"Anti-aliasing method",@"FXAA");pick(@"Anti-aliasing quality",@"Quality");
         pick(@"Anti-aliasing method",@"SMAA");tick();pick(@"Anti-aliasing quality",@"Ultra");
 #endif
         assert(fakeLock == 0 && mfx_requested() == MFX_40); return;
     }
     settings_restore_begin();
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_BOTW190)   /* 1.4.3's anti-aliasing rows on both */
     if(!strcmp(action,"restore")||!strcmp(action,"override")){
         assert(fakeSmaa&&fakeSmaaQuality==3&&fakeFxaaQuality==1);
         dm_gfx_aa_method_set(1);assert(atomic_load(&g_fin_fxaa_quality));
@@ -379,7 +429,7 @@ static void persistence_probe(const char *action) {
 }
 
 /* Original FXAA and split AA preferences through production selection state; no NSApplication, window or GPU. */
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_BOTW190)   /* 1.4.3's anti-aliasing rows on both */
 static void aa_preferences_probe(void) {
     settings_effects_restore();
     int method=atoi(getenv("SETTINGS_TEST_AA_METHOD"));
@@ -505,6 +555,119 @@ static void shots_share(int n, NSString *board) {
     __block NSInteger status = 0;
     dispatch_sync(totk_shot_worker(), ^{ status = totk_shot_post(json); });
     if (status != 200) { fprintf(stderr, "screenshots page: sharing picture %d answered %ld\n", n, (long)status); abort(); }
+}
+/* The HDR / EDR choice (runtime/hdr_auto.h, frontend.m front_hdr_auto): off, on, auto. No window: front_hdr_auto takes
+   the screen's potential EDR value from the test. */
+static void hdr_start(const char *env, const char *file) {
+    if (env) setenv("TOTK_HDR", env, 1); else unsetenv("TOTK_HDR");
+    if (file) runtime_setting_save("hdr.txt", file, "test"); else runtime_setting_remove("hdr.txt");
+    front_hdr_init();
+}
+static void hdr_probe(void) {
+    assert(getenv("SETTINGS_TEST_DIR"));
+    unsetenv("TOTK_HDR_CONTROL"); unsetenv("TOTK_MFX");
+#if !defined(TOTK_GAME_V143) && !defined(GAME_BOTW190)
+    /* 1.2.1 and Breath of the Wild 1.6.0 have no HDR: no row, and auto changes nothing */
+    hdr_start("auto", "auto"); front_hdr_auto(16, "probe XDR");
+    assert(!totk_hdr_available() && front_hdr_choice() == HDR_CHOICE_OFF && !front_hdr_enabled());
+    for (TOTKSettingRow *r in settings_rows()) assert(![r.title hasPrefix:@"HDR"]);
+#else
+    /* The start: TOTK_HDR, set and not empty, wins (1 on, auto auto, anything else off); otherwise hdr.txt's first word. */
+    static const struct { const char *env, *file; int choice; } starts[] = {
+        {NULL, NULL, HDR_CHOICE_OFF}, {NULL, "on", HDR_CHOICE_ON}, {NULL, " auto ", HDR_CHOICE_AUTO}, {NULL, "off", HDR_CHOICE_OFF},
+        {NULL, "1", HDR_CHOICE_OFF}, {NULL, "  ", HDR_CHOICE_OFF}, {"", "auto", HDR_CHOICE_AUTO}, {"", "on", HDR_CHOICE_ON},
+        {"1", NULL, HDR_CHOICE_ON}, {"1", "off", HDR_CHOICE_ON}, {"1", "auto", HDR_CHOICE_ON}, {"auto", NULL, HDR_CHOICE_AUTO},
+        {"auto", "off", HDR_CHOICE_AUTO}, {"auto", "on", HDR_CHOICE_AUTO}, {"0", "on", HDR_CHOICE_OFF}, {"0", "auto", HDR_CHOICE_OFF}};
+    for (size_t i = 0; i < sizeof starts / sizeof *starts; i++) { hdr_start(starts[i].env, starts[i].file); assert(front_hdr_choice() == starts[i].choice); }
+    /* On and off are the switch as before, whatever the screen. */
+    hdr_start(NULL, "on"); front_hdr_auto(1, "probe SDR monitor"); assert(front_hdr_enabled());
+    hdr_start(NULL, "off"); front_hdr_auto(16, "probe XDR"); assert(!front_hdr_enabled());
+    hdr_start(NULL, NULL); front_hdr_auto(16, "probe XDR"); assert(!front_hdr_enabled());   /* no setting: off, as before */
+    /* No window yet: auto starts from the main screen's own potential, whichever screen that is here. The switch is
+       put the other way first, so the start is seen to set it on an SDR screen and on an HDR one alike. */
+    int here = NSScreen.mainScreen && NSScreen.mainScreen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1;
+    hdr_start(NULL, here ? "off" : "on"); assert(front_hdr_enabled() == !here);
+    hdr_start("auto", NULL); assert(front_hdr_choice() == HDR_CHOICE_AUTO && front_hdr_enabled() == here);
+
+    /* Auto as the window moves: an SDR monitor (potential 1), an XDR screen (16), back. Frame interpolation stays on
+       through it: with HDR on MetalFX makes HDR frames (totk_mfx.m), so the game stays held at the mode's rate. */
+    front_hdr_auto(1, "probe SDR monitor"); assert(!front_hdr_enabled());
+    mfx_set(MFX_30); mfx_latch(); assert(mfx_enabled() == MFX_30);
+    front_hdr_auto(16, "probe XDR"); assert(front_hdr_enabled() && mfx_enabled() == MFX_30);
+    mfx_latch(); assert(mfx_enabled() == MFX_30 && mfx_requested() == MFX_30);
+    front_hdr_auto(1, "probe SDR monitor"); mfx_latch(); assert(!front_hdr_enabled() && mfx_enabled() == MFX_30);
+    mfx_set(MFX_OFF); mfx_latch();
+
+    /* The canvas is drawn for the headroom the screen has now, and macOS shows it untouched: drawn for the potential 16,
+       the built-in XDR screen's highlights were mapped down a second time to the 4 or so it had, dimmer than before. An
+       external HDR display can report current 1.0 while it shows HDR, and a canvas drawn for that showed none: there
+       the canvas is drawn for the potential. Off, or a screen without HDR, draws for SDR white. */
+    hdr_start(NULL, "on");
+    front_hdr_draw_for(4.18, 1.0, "probe external HDR display"); assert(front_hdr_headroom() == 4.18f);
+    front_hdr_draw_for(16, 4, "probe XDR"); assert(front_hdr_headroom() == 4);
+    front_hdr_draw_for(16, 1.2, "probe XDR"); assert(front_hdr_headroom() == 1.2f);
+    front_hdr_draw_for(16, NAN, "probe XDR"); assert(front_hdr_headroom() == 16);
+    front_hdr_draw_for(1, 1, "probe SDR monitor"); assert(front_hdr_headroom() == 1);
+    front_hdr_draw_for(NAN, 1, "probe"); assert(front_hdr_headroom() == 1);
+    /* The tag asks macOS for the potential, whatever the canvas is drawn for: macOS grants a tagged layer no more than
+       its tag (tagged with the current 1.2, the built-in XDR screen stayed at 1.2). The HDR peak row caps it, and it is
+       never below the peak a frame was drawn for. */
+    front_hdr_draw_for(16, 4, "probe XDR"); assert(front_hdr_tag_for(4) == 16);
+    front_hdr_draw_for(4.18, 1.0, "probe external HDR display"); assert(front_hdr_tag_for(4.18f) == 4.18f);
+    runtime_setting_save("hdr-peak.txt", "4", "test"); hdr_start(NULL, "on");
+    front_hdr_draw_for(16, 8, "probe XDR"); assert(front_hdr_headroom() == 8 && front_hdr_tag_for(4) == 4);
+    assert(front_hdr_tag_for(8) == 8);   /* a frame drawn for 8 before the row went down to 4 keeps a tag of 8 */
+    runtime_setting_remove("hdr-peak.txt"); hdr_start(NULL, "on");
+    front_hdr_draw_for(4, 8, "probe XDR"); assert(front_hdr_tag_for(8) == 8);
+    hdr_start(NULL, "off"); front_hdr_draw_for(16, 8, "probe XDR"); assert(front_hdr_headroom() == 1 && front_hdr_tag_for(1) == 1);
+    /* The layer itself: a canvas drawn for the current headroom is shown as it is (toneMapMode never), else the highlights
+       are mapped twice; one drawn for the potential (current 1) is mapped down by macOS (ifSupported), else what the
+       display lacks clips. The tag stays the potential each frame: tagged with the frame's peak, the screen stayed there. */
+    if (@available(macOS 26.0, *)) {
+        metalLayer = [CAMetalLayer layer];
+        hdr_start(NULL, "on");
+        front_hdr_draw_for(16, 4, "probe XDR"); front_hdr_present_mode(1);
+        assert(metalLayer.pixelFormat == MTLPixelFormatRGBA16Float && metalLayer.contentsHeadroom == 16);
+        assert([metalLayer.toneMapMode isEqualToString:CAToneMapModeNever]);
+        front_hdr_present_headroom(4); assert(metalLayer.contentsHeadroom == 16);
+        front_hdr_draw_for(4.18, 1.0, "probe external HDR display"); front_hdr_present_headroom(4.18f);
+        assert([metalLayer.toneMapMode isEqualToString:CAToneMapModeIfSupported] && fabs(metalLayer.contentsHeadroom - 4.18) < 0.01);
+        front_hdr_draw_for(4.18, 2.8, "probe external HDR display"); front_hdr_present_headroom(2.8f);
+        assert([metalLayer.toneMapMode isEqualToString:CAToneMapModeNever] && fabs(metalLayer.contentsHeadroom - 4.18) < 0.01);
+        front_hdr_present_mode(0);
+        assert(metalLayer.pixelFormat == MTLPixelFormatBGRA8Unorm && metalLayer.contentsHeadroom == 0);
+        assert([metalLayer.toneMapMode isEqualToString:CAToneMapModeAutomatic]);
+        metalLayer = nil;
+    }
+
+    /* hdr.txt takes each choice's word and the start reads it back. */
+    unsetenv("TOTK_HDR");
+    for (int c = HDR_CHOICE_OFF; c <= HDR_CHOICE_AUTO; c++) {
+        runtime_front_hdr_set(c); front_hdr_auto(c == HDR_CHOICE_ON ? 1 : 16, "probe");
+        assert(!strcmp(savedName, "hdr.txt") && !strcmp(savedWord, hdr_choice_word(c)) && front_hdr_choice() == c);
+        assert(front_hdr_enabled() == (c != HDR_CHOICE_OFF));
+        front_hdr_init(); assert(front_hdr_choice() == c);
+    }
+
+    /* The row: Off / Auto / On. It shows the choice, not the switch. Neither it nor frame interpolation changes the other. */
+    TOTKSettingRow *hdr = frame_row(@"HDR / EDR"), *interp = frame_row(@"Frame interpolation (MetalFX)");
+    assert(([hdr.choices isEqualToArray:@[@"Off", @"Auto (on an HDR screen)", @"On"]]));
+    assert(([hdr.values isEqualToArray:@[@(HDR_CHOICE_OFF), @(HDR_CHOICE_AUTO), @(HDR_CHOICE_ON)]] && hdr.set));
+    NSUInteger rows = 0; for (TOTKSettingRow *r in settings_rows()) rows += [r.title hasPrefix:@"HDR"];
+    assert(rows == SETTINGS_HDR_ROWS);
+    hdr.set(HDR_CHOICE_OFF); interp.set(MFX_30);
+    hdr.set(HDR_CHOICE_AUTO); front_hdr_auto(1, "probe SDR monitor");
+    assert(hdr.get() == HDR_CHOICE_AUTO && !front_hdr_enabled() && !strcmp(savedWord, "auto") && mfx_requested() == MFX_30);   /* auto keeps interpolation */
+    interp.set(MFX_40); assert(hdr.get() == HDR_CHOICE_AUTO && mfx_requested() == MFX_40);   /* auto is off here: nothing to turn off */
+    front_hdr_auto(16, "probe XDR"); assert(hdr.get() == HDR_CHOICE_AUTO && front_hdr_enabled());
+    interp.set(MFX_60);   /* auto is on here: HDR stays on with interpolation */
+    assert(hdr.get() == HDR_CHOICE_AUTO && front_hdr_enabled() && mfx_requested() == MFX_60);
+    hdr.set(HDR_CHOICE_ON); assert(hdr.get() == HDR_CHOICE_ON && front_hdr_enabled() && mfx_requested() == MFX_60);   /* On keeps interpolation */
+    mfx_latch(); assert(mfx_enabled() == MFX_60);
+    hdr.set(HDR_CHOICE_OFF); assert(hdr.get() == HDR_CHOICE_OFF && !front_hdr_enabled() && !strcmp(savedWord, "off"));
+    mfx_set(MFX_OFF); mfx_latch();
+#endif
+    puts("pass: HDR / EDR choice");
 }
 static void shots_probe(void) {
     const char *dir = getenv("SETTINGS_TEST_DIR"), *server = getenv("SHOTS_TEST_URL"); assert(dir);
@@ -893,6 +1056,13 @@ static void contrib_probe(void) {
     window = probe_window();
     window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
     settings_home_open = probe_home_open; homeOpens = 0;
+    /* Opened on another page, the board and contributors pages read nothing (2026-11-15: the panel is made again at
+       every opening, and each opening read both from the site); shown, below, they read at once. */
+    g_settings_page = SETTINGS_PAGE_DISPLAY; settings_show(1); [settingsPanel refresh];
+    TOTKContribPage *unseenContrib = (TOTKContribPage *)settingsPanel.pages[SETTINGS_PAGE_CONTRIB];
+    TOTKBoardPage *unseenBoard = (TOTKBoardPage *)settingsPanel.pages[SETTINGS_PAGE_BOARD];
+    assert(!unseenContrib.fetching && !unseenContrib.fetchedAt && !unseenBoard.fetching && !unseenBoard.fetchedAt);
+    settings_show(0);
     /* No install id yet: the contributors without a player, and no id made by asking. */
     g_settings_page = SETTINGS_PAGE_CONTRIB; settings_show(1);
     TOTKContribPage *page = (TOTKContribPage *)settingsPanel.pages[SETTINGS_PAGE_CONTRIB];
@@ -944,6 +1114,220 @@ static void contrib_probe(void) {
     settings_home_open = settings_home_open_default;
     settings_show(0);
 }
+/* The labelled-stops slider and a row that greys out (settings_stops, TOTKSettingRow.enabled), on a panel of just those two rows. */
+static void stops_probe(void) {
+    [NSApplication sharedApplication];
+    __block int current = 20, last = -1; __block BOOL on = YES;
+    TOTKSettingRow *stops = settings_stops(@"Stops", @[@"a", @"b", @"c"], @[@10, @20, @30], ^int{ return current; }, ^(int v) { current = last = v; });
+    __block int switchSets = 0;   /* the switch reads on; a set is counted */
+    TOTKSettingRow *sw = settings_row(@"Switch", nil, nil, ^int{ return 1; }, ^(int v) { (void)v; switchSets++; });
+    sw.enabled = ^BOOL{ return on; };
+    __block BOOL slideOn = YES;   /* a third row: stops that grey out ("Upscale to" while MetalFX is off) */
+    TOTKSettingRow *dim = settings_stops(@"Dim", @[@"x", @"y"], @[@0, @1], ^int{ return 0; }, ^(int v) { (void)v; });
+    dim.enabled = ^BOOL{ return slideOn; };
+    stops.page = sw.page = dim.page = SETTINGS_PAGE_DISPLAY;
+    settingsPanel = [[TOTKSettingsPanel alloc] initWithRows:@[stops, sw, dim]];
+    [settingsPanel selectPage:SETTINGS_PAGE_DISPLAY]; settings_refresh_all();
+    NSSlider *s = (NSSlider *)stops.control;
+    assert([s isKindOfClass:NSSlider.class] && s.numberOfTickMarks == 3 && !s.continuous && s.allowsTickMarkValuesOnly);
+    assert(s.minValue == 0 && s.maxValue == 2);
+    assert(s.integerValue == 1 && [stops.valueLabel.stringValue isEqualToString:@"b"]);
+    assert(stops.valueLabel.alignment == NSTextAlignmentRight);
+    NSString *wide = @"2K (2560×1440)";
+    assert([wide sizeWithAttributes:@{NSFontAttributeName: stops.valueLabel.font}].width <= stops.valueLabel.frame.size.width);
+    s.integerValue = 2; [stops changed:s];
+    assert(last == 30 && [stops.valueLabel.stringValue isEqualToString:@"c"]);
+    last = -1; [stops changed:s];   /* released on the stop it already has: nothing applied again (a Resolution pick
+                                       makes the rows again and sizes the window) */
+    assert(last == -1 && [stops.valueLabel.stringValue isEqualToString:@"c"]);
+    settingsPanel.controllerIndex = 0;
+    [settingsPanel controllerChange:1 select:NO];   /* right from the last stop stays there, nothing applied */
+    assert(s.integerValue == 2 && last == -1 && [stops.valueLabel.stringValue isEqualToString:@"c"]);
+    [settingsPanel controllerChange:-1 select:NO];
+    assert(s.integerValue == 1 && last == 20 && [stops.valueLabel.stringValue isEqualToString:@"b"]);
+    assert(sw.control.enabled);
+    /* a switch stepped to the state it has applies nothing again (right on an on switch), one that changes does */
+    settingsPanel.controllerIndex = 1; [settingsPanel controllerChange:1 select:NO];
+    assert(switchSets == 0 && ((NSSwitch *)sw.control).state == NSControlStateValueOn);
+    [settingsPanel controllerChange:-1 select:NO]; assert(switchSets == 1);
+    on = NO; settings_refresh_all();
+    assert(!sw.control.enabled && ![settingsPanel controllerEnabled:1] && [settingsPanel controllerEnabled:0]);
+    on = YES; settings_refresh_all(); assert(sw.control.enabled);
+    /* a greyed stops row dims its label too, not only the slider */
+    assert(dim.control.enabled && dim.valueLabel.alphaValue == 1);
+    slideOn = NO; settings_refresh_all();
+    assert(!dim.control.enabled && dim.valueLabel.alphaValue < 0.6 && ![settingsPanel controllerEnabled:2]);
+    slideOn = YES; settings_refresh_all(); assert(dim.control.enabled && dim.valueLabel.alphaValue == 1);
+    puts("pass: slider stops");
+}
+/* The Display page's Resolution, MetalFX and Upscale to rows on the production panel, what reaches the graphics layer
+   (fakeMfxTarget: the flag "mfx_target", 0 the window) and graphics-mfx-target.txt, which the next start reads. */
+static void restore_output(int mode, const char *target) {   /* a start: the saved files, then the game's patches in */
+    settings_save_int("graphics-output.txt", mode, "test");
+    if (target) runtime_setting_save("graphics-mfx-target.txt", target, "test"); else runtime_setting_remove("graphics-mfx-target.txt");
+    assert(runtime_output_mode_set(OUTPUT_MODE_OFF));
+    fakeMfxTarget = 0xffffffffu; settings_restore_start(); settings_restore_ready();
+}
+static void mfx_target_probe(void) {
+    assert(getenv("SETTINGS_TEST_DIR"));
+    unsetenv("TOTK_MFX"); unsetenv("TOTK_OUTPUT_RES"); unsetenv("TOTK_MFX_OUTPUT"); unsetenv("TOTK_MFX_UPSCALE");
+    mfxup_output_enabled(); mfxup_enabled();   /* their environment read once, here: off */
+    settings_test_output_init(); settings_test_aspect_init(16.0 / 9);
+    window = probe_window();
+    window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
+    settings_show(1); assert(settingsOpen);
+    const BOOL native = !!(runtime_output_modes() & 1 << OUTPUT_MODE_NATIVE);   /* not Breath of the Wild 1.9.0 here (its canvas fixed at 1080p) */
+    NSArray<NSString *> *at1080 = @[@"Window", @"2560×1440", @"3840×2160", @"5120×2880"];
+
+    /* A 2K app: the render sizes it has; MetalFX off, Upscale to greyed out. */
+    if (native) assert(row(@"Resolution").stops && [row(@"Resolution").choices isEqualToArray:(@[@"720p", @"1080p", @"2K (2560×1440)"])]);
+    else assert([row(@"Resolution").choices isEqualToArray:@[@"1080p"]] && greyed(@"Resolution"));
+    stopped(@"Resolution", @"1080p"); assert(!switched(@"MetalFX") && !greyed(@"MetalFX") && greyed(@"Upscale to"));
+
+    /* 1080p + MetalFX: today's mode and both stages; the targets wider than 1080p, the window first. */
+    metalfx(YES);
+    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && mfxup_enabled() && fakeMfxTarget == 0);
+    assert(!greyed(@"Upscale to") && [row(@"Upscale to").choices isEqualToArray:at1080]); stopped(@"Upscale to", @"Window");
+    slide(@"Upscale to", @"3840×2160");
+    assert(fakeMfxTarget == mfx_target_pack(3840, 2160) && target_file() == mfx_target_pack(3840, 2160));
+    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled()); window_is(2160);
+    stopped(@"Upscale to", @"3840×2160");
+
+    /* MetalFX off: no fixed target left behind (it costs a 4K texture); on again: the target comes back. */
+    metalfx(NO);
+    assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0 && !mfxup_output_enabled() && !mfxup_enabled());
+    assert(greyed(@"Upscale to") && target_file() == mfx_target_pack(3840, 2160)); window_is(1080);
+    metalfx(YES);
+    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && fakeMfxTarget == mfx_target_pack(3840, 2160)); stopped(@"Upscale to", @"3840×2160");
+
+    if (native) {
+        /* A larger render drops a target no longer larger than it to the window. */
+        slide(@"Upscale to", @"2560×1440"); assert(fakeMfxTarget == mfx_target_pack(2560, 1440));
+        slide(@"Resolution", @"2K (2560×1440)");
+        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && switched(@"MetalFX") && fakeMfxTarget == 0 && target_file() == 0);
+        assert([row(@"Upscale to").choices isEqualToArray:(@[@"Window", @"3840×2160", @"5120×2880"])]); stopped(@"Upscale to", @"Window");
+        slide(@"Resolution", @"1080p"); assert(runtime_output_mode() == OUTPUT_MODE_METALFX && fakeMfxTarget == 0);   /* it stays dropped */
+#ifdef TOTK_GAME_V143
+        /* A 5K app (1.4.3): 4K + MetalFX is today's 4K to 5K, 5K has nothing larger, and the switch comes back at 2K. */
+        settings_test_output_cap(5120, 2880); settings_rebuild(); tick();
+        slide(@"Resolution", @"2K (2560×1440)"); assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX);
+        slide(@"Resolution", @"4K (3840×2160)");
+        assert([row(@"Resolution").choices isEqualToArray:(@[@"720p", @"1080p", @"2K (2560×1440)", @"4K (3840×2160)", @"5K (5120×2880)"])]);
+        assert(runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX && fakeMfxTarget == mfx_target_pack(5120, 2880));
+        assert(!mfxup_output_enabled() && !mfxup_enabled() && switched(@"MetalFX") && [row(@"Upscale to").choices isEqualToArray:@[@"5120×2880"]]);
+        stopped(@"Upscale to", @"5120×2880"); window_is(2880);
+        slide(@"Resolution", @"5K (5120×2880)");
+        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_5K && fakeMfxTarget == 0 && greyed(@"MetalFX") && !switched(@"MetalFX") && greyed(@"Upscale to"));
+        slide(@"Resolution", @"2K (2560×1440)");
+        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && switched(@"MetalFX") && fakeMfxTarget == 0);
+        settings_test_output_cap(2560, 1440); settings_rebuild(); tick();
+#endif
+        slide(@"Resolution", @"1080p"); metalfx(NO); assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
+    }
+#ifndef TOTK_GAME_V143
+    /* A 4K app on 1.2.1 and Breath of the Wild (slice 2): 4K + MetalFX is 1.4.3's 4K to 5K, a 3840x2160 canvas with both
+       MetalFX stages off and the fixed 5K target, so the switch is no longer greyed at 4K. Breath of the Wild 1.9.0 is an
+       automatic start here (its canvas is otherwise fixed at 1080p in this probe). */
+    if (!native) metalfx(NO);   /* 1.9.0 comes here from 1080p + MetalFX */
+    assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
+    settings_test_output_cap(3840, 2160); settings_rebuild(); tick();
+    assert([row(@"Resolution").choices isEqualToArray:(@[@"720p", @"1080p", @"2K (2560×1440)", @"4K (3840×2160)"])]);
+    slide(@"Resolution", @"4K (3840×2160)");
+    assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_4K && runtime_output_size_current() == SIZE(3840, 2160) && fakeMfxTarget == 0);
+    assert(!greyed(@"MetalFX") && !switched(@"MetalFX") && greyed(@"Upscale to"));
+    metalfx(YES);
+    assert(runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX && runtime_output_size_current() == SIZE(3840, 2160));
+    assert(fakeMfxTarget == mfx_target_pack(5120, 2880) && !mfxup_output_enabled() && !mfxup_enabled());
+    assert(!greyed(@"Upscale to") && [row(@"Upscale to").choices isEqualToArray:@[@"5120×2880"]]); stopped(@"Upscale to", @"5120×2880");
+    window_is(2880);
+    slide(@"Resolution", @"2K (2560×1440)");   /* the switch as it was left; 2K's window, the 5K target gone */
+    assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && switched(@"MetalFX") && fakeMfxTarget == 0);
+    slide(@"Resolution", @"4K (3840×2160)"); assert(runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX && fakeMfxTarget == mfx_target_pack(5120, 2880));
+    metalfx(NO); assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_4K && fakeMfxTarget == 0);   /* no 5K texture left behind */
+    slide(@"Resolution", @"1080p"); assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
+    /* 720p + MetalFX (slice 2: Breath of the Wild too, as 1.2.1 had it): the 1280x720 canvas, both stages on, a fixed
+       target above it; on 1.9.0 the first present's start rule keeps MetalFX on a canvas up to 1920 wide. */
+    slide(@"Resolution", @"720p"); metalfx(YES);
+    assert(!greyed(@"MetalFX") && runtime_output_mode() == OUTPUT_MODE_720P_METALFX && runtime_output_size_current() == SIZE(1280, 720));
+    assert(mfxup_output_enabled() && mfxup_enabled() && fakeMfxTarget == 0);
+    assert([row(@"Upscale to").choices isEqualToArray:(@[@"Window", @"1920×1080", @"2560×1440", @"3840×2160", @"5120×2880"])]);
+    slide(@"Upscale to", @"1920×1080"); assert(fakeMfxTarget == mfx_target_pack(1920, 1080) && runtime_output_mode() == OUTPUT_MODE_720P_METALFX);
+#ifdef GAME_BOTW190
+    /* The first present runs botw_output_tick once, and the 4K check below needs that run; here its test for keeping
+       MetalFX (output_mfx_canvas), which that tick applies, on this canvas. */
+    int settings_test_output_mfx_canvas(void);
+    assert(settings_test_output_mfx_canvas() && mfxup_output_enabled() && runtime_output_mode() == OUTPUT_MODE_720P_METALFX);
+#endif
+    fakeMfxTarget = 0xffffffffu;
+    assert(runtime_output_mode_set(OUTPUT_MODE_720P_METALFX) && fakeMfxTarget == 0 && mfxup_output_enabled() && mfxup_enabled());
+    metalfx(NO); assert(runtime_output_mode() == OUTPUT_MODE_720P && fakeMfxTarget == 0 && !mfxup_output_enabled());
+    slide(@"Resolution", @"1080p"); assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
+    settings_test_output_cap(2560, 1440); settings_rebuild(); tick();
+#endif
+    settings_show(0);
+
+    /* A start: an old save (no target file) comes back as the same picture; a saved target comes back. */
+    restore_output(OUTPUT_MODE_METALFX, NULL);
+    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && fakeMfxTarget == 0);
+    restore_output(OUTPUT_MODE_METALFX, "3840x2160");
+    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && fakeMfxTarget == mfx_target_pack(3840, 2160));
+    window_is(2160);   /* the window follows the target, as the panel's pick does */
+    if (native) {   /* the panel open while the saved mode comes in: Upscale to's stops follow the new render size */
+        settings_show(1); assert(settingsOpen);
+        restore_output(OUTPUT_MODE_OFF, NULL); tick(); assert([row(@"Upscale to").choices isEqualToArray:at1080]);
+        restore_output(OUTPUT_MODE_NATIVE_METALFX, NULL); tick();
+        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && [row(@"Upscale to").choices isEqualToArray:(@[@"Window", @"3840×2160", @"5120×2880"])]);
+        settings_show(0);
+    }
+    restore_output(OUTPUT_MODE_OFF, "3840x2160");   /* kept for when MetalFX is on, nothing upscaled now */
+    assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0 && target_file() == mfx_target_pack(3840, 2160));
+    /* A save of 4K + MetalFX to 5K (from 1.4.3's pop-up, or slice 2's 1.2.1 and Breath of the Wild) in a 4K app. */
+    settings_test_output_cap(3840, 2160);
+    restore_output(OUTPUT_MODE_4K_TO_5K_METALFX, NULL);
+    assert(runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX && runtime_output_size_current() == SIZE(3840, 2160));
+    assert(fakeMfxTarget == mfx_target_pack(5120, 2880) && !mfxup_output_enabled() && !mfxup_enabled());
+#ifdef GAME_BOTW190
+    /* Then the game's first present: 1.9.0 turns MetalFX off on a canvas above 1080p that is not native 2K's (#1806).
+       This mode uses only the fixed target, which that rule leaves alone. The window stage, left on here as a start
+       with TOTK_MFX_OUTPUT would have it, shows the rule ran. */
+    void settings_test_output_first_present(void);
+    mfxup_output_set(1);
+    settings_test_output_first_present();
+    assert(!mfxup_output_enabled() && fakeMfxTarget == mfx_target_pack(5120, 2880) && runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX);
+#endif
+    /* The runtime itself sends the fixed 5K target with the mode and takes it back with any other (as 1.4.3 always did),
+       not only the settings layer after it. */
+    fakeMfxTarget = 0xffffffffu;
+    assert(runtime_output_mode_set(OUTPUT_MODE_4K_TO_5K_METALFX) && fakeMfxTarget == mfx_target_pack(5120, 2880));
+    assert(runtime_output_mode_set(OUTPUT_MODE_NATIVE_4K) && fakeMfxTarget == 0 && runtime_output_mode() == OUTPUT_MODE_NATIVE_4K);
+    settings_test_output_cap(2560, 1440);
+    /* A target file that is not one of the stops, or not one for 1080p, means the window. */
+    const char *bad[] = {"abc", "9999x9999", "1280x720", "1920x1080"};   /* the last: in the list, not larger than the 1080p render */
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        restore_output(OUTPUT_MODE_METALFX, bad[i]);
+        assert(runtime_output_mode() == OUTPUT_MODE_METALFX && fakeMfxTarget == 0);
+    }
+    /* TOTK_MFX_OUTPUT decides the picture: the saved target is not read either. */
+    setenv("TOTK_MFX_OUTPUT", "1", 1);
+    assert(settingsMfxTarget == 0);   /* the precondition: a target read from the file shows below, leftover state cannot hide one */
+    restore_output(OUTPUT_MODE_METALFX, "3840x2160");
+    assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0xffffffffu);   /* nothing sent: it stays 0 */
+    for (TOTKSettingRow *r in settings_rows()) if ([r.title isEqualToString:@"Upscale to"]) assert(r.get() == 0);   /* nor kept for the panel */
+    unsetenv("TOTK_MFX_OUTPUT");
+    /* The VR page keeps today's resolution pop-up (1.4.3's labels checked); a plain mode picked there leaves no fixed
+       target behind. */
+    restore_output(OUTPUT_MODE_METALFX, "3840x2160"); assert(fakeMfxTarget == mfx_target_pack(3840, 2160));
+    fakeVrEnabled = 1;
+    TOTKSettingRow *vr = nil; for (TOTKSettingRow *r in settings_rows()) if ([r.title isEqualToString:@"Game render resolution"]) vr = r;
+    assert(vr && !vr.stops && vr.set);
+#ifdef TOTK_GAME_V143
+    assert(([vr.choices isEqualToArray:(@[@"720p", @"720p + MetalFX upscaling", @"1080p", @"1080p + MetalFX upscaling",
+                                          @"2K (2560×1440)", @"2K + MetalFX upscaling (4K screens)"])]));
+#endif
+    vr.set(OUTPUT_MODE_OFF); assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
+    fakeVrEnabled = 0;
+    puts("pass: mfx target rows");
+}
 int main(int argc, const char **argv) { @autoreleasepool {
     setenv("TOTK_BOARD_URL", "http://127.0.0.1:9/v1/board", 1);   /* the 排行榜 page reads no real board in a test */
     setenv("TOTK_SHOT_URL", "http://127.0.0.1:9/v1/shots", 1);    /* nor the 截图分享 page real pictures */
@@ -985,19 +1369,82 @@ int main(int argc, const char **argv) { @autoreleasepool {
 #endif
         puts("pass: supported VR settings rows");return 0;
     }
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_BOTW190)   /* 1.4.3's anti-aliasing rows on both */
     if(argc==2&&!strcmp(argv[1],"aa")){aa_preferences_probe();return 0;}
 #endif
+    if (argc==2 && !strcmp(argv[1],"stops")) { setenv("TOTK_UI_LANG","en",1); stops_probe(); return 0; }
     if (argc==2 && !strcmp(argv[1],"frame")) { frame_probe(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"hdr")) { setenv("TOTK_UI_LANG","en",1); hdr_probe(); return 0; }
     [NSApplication sharedApplication];
     controller_map_default(fakeMap, fakeModes); setenv("TOTK_UI_LANG", "en", 1); unsetenv("TOTK_SOURCE_COMMIT");
     fakeUsersCount = 2; fakeUsersActive = 0;   /* the store the User page reads (tests/test_users.c covers the files) */
     snprintf(fakeUsers[0].name, sizeof fakeUsers[0].name, "Local");
     snprintf(fakeUsers[1].name, sizeof fakeUsers[1].name, "Zelda");
     for (int i = 0; i < 2; i++) { arc4random_buf(&fakeUsers[i].lo, sizeof fakeUsers[i].lo); arc4random_buf(&fakeUsers[i].hi, sizeof fakeUsers[i].hi); }
+    if (argc == 2 && !strcmp(argv[1], "mfx-target")) { mfx_target_probe(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "shots")) { shots_probe(); puts(getenv("SHOTS_TEST_URL") ? "pass: screenshots page with pictures" : "pass: screenshots page"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "nick")) { nick_probe(); puts(getenv("NICK_TEST_URL") ? "pass: nickname with the server" : "pass: nickname"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "contrib")) { contrib_probe(); puts(getenv("CONTRIB_TEST_URL") ? "pass: contribution page with the server" : "pass: contribution page"); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "dsu")) {
+        window=probe_window();window.contentView=[[TOTKInputView alloc] initWithFrame:NSMakeRect(0,0,1280,720)];
+        g_settings_page=SETTINGS_PAGE_INPUT;settings_show(1);
+        assert(row(@"DSU input") && row(@"DSU server").buttonAction);
+        pick(@"DSU controller slot", @"2");assert(fakeDSU.slot==2);
+        NSSwitch *toggle=(NSSwitch *)row(@"DSU input").control;toggle.state=NSControlStateValueOn;
+        [row(@"DSU input") changed:toggle];assert(fakeDSU.enabled);
+        settings_dsu_change(-1,0,@"localhost:1234");[settingsPanel refresh];
+        assert([row(@"DSU server").textLabel.stringValue isEqualToString:@"localhost:1234"]);
+        fakeDSUStatus=(RuntimeDSUStatus){.connected=1,.sensor=1,.buttons=1,.axes={128,255,0,128},.acc={0,0,-1},.gyro={10,-20,30}};
+        [settingsPanel refresh];assert([row(@"DSU status").textLabel.stringValue containsString:@"Connected"]);
+        assert([row(@"DSU status").textLabel.stringValue containsString:@"-20.0"]);
+        assert([row(@"DSU status").textLabel.stringValue containsString:@"L128,255 R0,128"]);
+        assert(row(@"DSU status").fullWidthText && row(@"DSU status").textLabel.bounds.size.width>600);
+        NSUInteger dsuRows=0;for(TOTKSettingRow *r in settingsPanel.rows)if([r.title hasPrefix:@"DSU "])dsuRows++;
+        assert(dsuRows==4);
+        footer_spacing_probe();
+        for(const char **language=(const char *[]){"en","zh",NULL};*language;language++){
+            setenv("TOTK_UI_LANG",*language,1);settings_rebuild();[settingsPanel selectPage:SETTINGS_PAGE_INPUT];[settingsPanel refresh];
+            const char *png=getenv("DSU_TEST_PNG");if(png){
+                NSBitmapImageRep *rep=[settingsPanel bitmapImageRepForCachingDisplayInRect:settingsPanel.bounds];
+                [settingsPanel cacheDisplayInRect:settingsPanel.bounds toBitmapImageRep:rep];
+                NSString *file=[NSString stringWithFormat:@"%s-%s.png",png,*language];
+                assert([[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:file atomically:YES]);
+            }
+        }
+        fakeDSUStatus.connected=fakeDSUStatus.sensor=0;[settingsPanel refresh];
+        assert([row(@"DSU 状态").textLabel.stringValue containsString:@"等待"]);
+        fakeDSU.locked=1;settings_rebuild();assert(!row(@"DSU 输入（环境变量指定）").control.enabled && !row(@"DSU 服务器").buttonAction);
+        [settingsPanel.timer invalidate];puts("pass: DSU settings, live status, localization and environment lock");return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "look")) {
+        /* Pictures of every page for a look, no checks: <prefix>-<tab>.png and <prefix>-<tab>-pad.png (a row picked with the
+           controller), the panel over a bright stand-in for the game's picture. The blur behind the glass is the window
+           server's and is not in these: they show the tint over the picture as it is. */
+        settings_test_output_init();
+        playtime=[[TOTKPlaytime alloc] initWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+        window = probe_window();
+        window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
+        window.contentView.wantsLayer = YES;
+        CAGradientLayer *scene = [CAGradientLayer layer]; scene.frame = window.contentView.bounds;
+        scene.colors = @[(id)[NSColor colorWithCalibratedRed:0.35 green:0.62 blue:0.90 alpha:1].CGColor, (id)[NSColor colorWithCalibratedRed:0.86 green:0.90 blue:0.78 alpha:1].CGColor,
+                         (id)[NSColor colorWithCalibratedRed:0.30 green:0.55 blue:0.25 alpha:1].CGColor, (id)[NSColor colorWithCalibratedRed:0.16 green:0.30 blue:0.14 alpha:1].CGColor];
+        scene.locations = @[@0, @0.45, @0.55, @1]; scene.startPoint = CGPointMake(0.3, 1); scene.endPoint = CGPointMake(0.7, 0);
+        [window.contentView.layer addSublayer:scene];
+        press(18); assert(settingsOpen && settingsPanel);
+        for (int tab = 0; tab < settings_pages(); tab++) for (int pad = 0; pad < 2; pad++) {
+            [settingsPanel selectPage:settings_tab_page(tab)]; tick();
+            if (pad) { pad_press(PAD_DOWN); pad_press(PAD_DOWN); } else settings_pointer_used();
+            NSView *v = window.contentView; [v layoutSubtreeIfNeeded]; [v displayIfNeeded]; [CATransaction flush];
+            NSSize z = v.bounds.size; const CGFloat k = 2;
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)(z.width * k) pixelsHigh:(NSInteger)(z.height * k)
+                bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+            NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            CGContextScaleCTM(context.CGContext, k, k); [v.layer renderInContext:context.CGContext]; [context flushGraphics];
+            NSString *path = [NSString stringWithFormat:@"%s-%d%s.png", argv[2], tab, pad ? "-pad" : ""];
+            assert([[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES]);
+        }
+        [settingsPanel.timer invalidate]; return 0;
+    }
     if (argc == 2) { persistence_probe(argv[1]); puts("pass: settings persistence"); return 0; }
     unsetenv("TOTK_MFX"); /* priority/disabled row covered by the headless frame probe */
     setenv("TOTK_OUTPUT_RES", "2560x1440", 1);   /* the native size the resolution row names */
@@ -1012,12 +1459,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
     runtime_input_key_synthetic(18, 1); runtime_input_key_synthetic(18, 1); tick(); runtime_input_key_synthetic(18, 0); tick();
     assert(settingsOpen && fakeSettingsCapture && settingsPanel && !settingsPanel.hidden && settingsPanel.superview == window.contentView);
     assert(NSContainsRect(window.contentView.bounds, settingsPanel.frame));
-    assert(settingsPanel.allRows.count == 28 + 3*TOTK_V143 + BOTW_V190 + (TOTK_V143 && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129) */   /* 17 (anisotropy last on the display page, controller
+    assert(settingsPanel.allRows.count == 34 + 3*TOTK_V143 + 2*BOTW_V190 + ((TOTK_V143 || BOTW_V190) && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129; BotW 1.9.0) */   /* 17 (anisotropy last on the display page, controller
                                                                  background input on the input page), the user page's
                                                                  two, then the effects page: FOV, two distances, shadows,
                                                                  depth of field, FXAA, sharpening and effect switches
                                                                  (1.4.3, and Breath of the Wild 1.9.0 with its shadow
-                                                                 resolution and AO live), or eight greyed rows */
+                                                                 resolution and AO live; both with the anti-aliasing method
+                                                                 and, for FXAA, its quality), or eight greyed rows */
 
     /* Native 4K modes as game_patches.c serves them for 1.2.1 (the fixture swaps in a 4K swapchain); off again before
        the rows below read the mode. */
@@ -1042,11 +1490,25 @@ int main(int argc, const char **argv) { @autoreleasepool {
 
     /* Overlay: all -> FPS + playtime -> off; the corner box follows. */
     hud_publish(HUD_FPS, "FPS 60  2560x1440", 0); hud_publish(HUD_SHADER, "New shaders 3 / total 9", 0);
-    shows(@"Overlay", @"All (FPS, shaders, load, playtime)");
+    shows(@"Overlay", @"All");
+    /* user 2026-11-18: no notes in brackets, the choices in reverse, "FPS 全信息" renamed and last */
+    assert([menu(@"Overlay").itemTitles isEqualToArray:(@[@"Off", @"Bare FPS", @"FPS + playtime", @"All", @"FPS and frame debug info"])]);
     pick(@"Overlay", @"FPS + playtime"); assert(fps_overlay_hud_mode() == HUD_MODE_MINIMAL);
     if (hudBox) { TOTKHudBox *b = (TOTKHudBox *)hudBox; assert(!b.hidden && [b.label.stringValue isEqualToString:@"FPS 60  2560x1440\nSession  0 h 00 m | Total  0 h 00 m\nSettings: key 1 · controller L3 + R3"]); }   /* the last line: how to open this panel (a DualSense connected) */
+    /* Bare FPS (user 2026-11-18: "极简fps 只显示 fps和分辨率， 放大3倍（只有这个 放大3倍）"): the FPS line alone, at three
+       times the font of the other modes. */
+    CGFloat usual = 0; if (hudBox) usual = [[((TOTKHudBox *)hudBox).label.attributedStringValue attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] pointSize];
+    pick(@"Overlay", @"Bare FPS"); assert(fps_overlay_hud_mode() == HUD_MODE_BARE);
+    assert(hud_line_shown(HUD_FPS) && !hud_line_shown(HUD_SHADER) && !hud_line_shown(HUD_LOAD));
+    if (hudBox) { TOTKHudBox *b = (TOTKHudBox *)hudBox; assert(!b.hidden && [b.label.stringValue isEqualToString:@"FPS 60  2560x1440"]);
+        NSFont *font = [b.label.attributedStringValue attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL];
+        assert(usual > 0 && fabs(font.pointSize - HUD_BARE_SCALE * usual) < 0.01); }
+    { fps_overlay_info info = {.fps = 46, .screen_w = 2560, .screen_h = 1440, .mfx = 1, .gen = 0, .big = 1, .scene_w = 1707, .scene_h = 960}; char line[96];
+      fps_overlay_text(&info, line, sizeof line); assert(!strcmp(line, "FPS 46  2560x1440"));   /* no internal size, MetalFX or 2K mark */
+      pick(@"Overlay", @"FPS + playtime"); fps_overlay_text(&info, line, sizeof line); assert(strstr(line, "(1707x960)") && strstr(line, "MetalFX")); }
+    if (hudBox) assert(fabs([[((TOTKHudBox *)hudBox).label.attributedStringValue attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] pointSize] - usual) < 0.01);   /* only that mode is larger */
     pick(@"Overlay", @"Off"); assert(fps_overlay_hud_mode() == HUD_MODE_OFF && (!hudBox || hudBox.hidden));
-    pick(@"Overlay", @"All (FPS, shaders, load, playtime)");
+    pick(@"Overlay", @"All");
     if (hudBox) assert(!hudBox.hidden && [((TOTKHudBox *)hudBox).label.stringValue containsString:@"New shaders"]);
 
     if (hudBox) assert([((TOTKHudBox *)hudBox).label.stringValue containsString:@"Session  0 h 00 m | Total  0 h 00 m"]);
@@ -1081,37 +1543,51 @@ int main(int argc, const char **argv) { @autoreleasepool {
     assert(menu(@"Frame interpolation").numberOfItems == 6 && menu(@"Frame lock").numberOfItems == 7);
     pick(@"Frame interpolation", @"Off"); mfx_latch(); assert(!mfx_enabled());
 
-    /* Resolution: the player picks; 1080p without MetalFX at the start. */
-    mfxup_output_set(0); mfxup_set(0); shows(@"Resolution", @"1080p");
+    /* Resolution, MetalFX, Upscale to: the render size, the switch, the size MetalFX upscales to. 1080p without MetalFX
+       at the start; Upscale to greyed out while MetalFX is off. */
+    mfxup_output_set(0); mfxup_set(0); stopped(@"Resolution", @"1080p");
+    assert(!switched(@"MetalFX") && greyed(@"Upscale to"));
     BOOL nativeResolution = !!(runtime_output_modes() & (1 << OUTPUT_MODE_NATIVE));
     if (nativeResolution) {
-    BOOL mfx720 = !!(runtime_output_modes() & (1 << OUTPUT_MODE_720P_METALFX));   /* Tears of the Kingdom; not Breath of the Wild */
-    assert(menu(@"Resolution").numberOfItems == 5 + mfx720 && [menu(@"Resolution").itemTitles.firstObject isEqualToString:@"720p"]);
+    BOOL mfx720 = !!(runtime_output_modes() & (1 << OUTPUT_MODE_720P_METALFX));   /* every game once its picture is switchable */
+    assert(row(@"Resolution").stops && [row(@"Resolution").choices isEqualToArray:(@[@"720p", @"1080p", @"2K (2560×1440)"])]);
+    slide(@"Resolution", @"720p");
     if (mfx720) {
-    pick(@"Resolution", @"720p + MetalFX upscaling");   /* the 720p canvas, MetalFX scaling it to a 1080p window */
+    metalfx(YES);   /* the 720p canvas, MetalFX scaling it to a 1080p window */
     assert(runtime_output_mode() == OUTPUT_MODE_720P_METALFX && mfxup_output_enabled() && runtime_output_size_current() == SIZE(1280, 720));
     window_is(1080);
-    } else assert(!runtime_output_mode_set(OUTPUT_MODE_720P_METALFX));
-    pick(@"Resolution", @"720p"); assert(runtime_output_mode() == OUTPUT_MODE_720P && !mfxup_output_enabled() && runtime_output_size_current() == SIZE(1280, 720));
+    metalfx(NO);
+    } else assert(greyed(@"MetalFX") && !runtime_output_mode_set(OUTPUT_MODE_720P_METALFX));
+    assert(runtime_output_mode() == OUTPUT_MODE_720P && !mfxup_output_enabled() && runtime_output_size_current() == SIZE(1280, 720));
     window_is(720);
+    slide(@"Resolution", @"1080p");
     } else {
-        assert(menu(@"Resolution").numberOfItems == 2);
-        assert([menu(@"Resolution") indexOfItemWithTitle:@"720p"] < 0);
+        assert(!row(@"Resolution").stops && [row(@"Resolution").choices isEqualToArray:@[@"1080p"]] && greyed(@"Resolution"));
         assert(!runtime_output_mode_set(OUTPUT_MODE_720P) && !runtime_output_mode_set(OUTPUT_MODE_720P_METALFX) && !runtime_output_mode_set(OUTPUT_MODE_NATIVE));
     }
-    pick(@"Resolution", @"1080p + MetalFX upscaling");
+    metalfx(YES);
     assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && runtime_output_size_current() == SIZE(1920, 1080));
+    assert(!greyed(@"Upscale to")); stopped(@"Upscale to", @"Window");
+    window_is(1440);
+    metalfx(NO);
     if (nativeResolution) {
-    pick(@"Resolution", @"2K (2560×1440)");
+    slide(@"Resolution", @"2K (2560×1440)");
     assert(runtime_output_mode() == OUTPUT_MODE_NATIVE && !mfxup_output_enabled() && runtime_output_size_current() == SIZE(2560, 1440));
     window_is(1440);   /* the window takes the picked size at once */
+    slide(@"Resolution", @"1080p");
     }
-    pick(@"Resolution", @"1080p");
     assert(runtime_output_mode() == OUTPUT_MODE_OFF && !mfxup_output_enabled() && runtime_output_size_current() == SIZE(1920, 1080));
     window_is(1080);
     if (nativeResolution) {
-        settings_test_output_size(2560, 1440); shows(@"Resolution", @"2K (2560×1440)");   /* set elsewhere: shown */
+        settings_test_output_size(2560, 1440); stopped(@"Resolution", @"2K (2560×1440)");   /* set elsewhere: shown */
         settings_test_output_size(1920, 1080);
+    }
+    /* The controller steps the slider one stop and keeps its place on the row though the rows are made again. */
+    if (nativeResolution) {
+        NSUInteger at = [settingsPanel.rows indexOfObject:row(@"Resolution")]; assert(at != NSNotFound);
+        settingsPanel.controllerIndex = (NSInteger)at; [settingsPanel controllerChange:1 select:NO]; tick();
+        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE && settingsPanel.controllerIndex == (NSInteger)[settingsPanel.rows indexOfObject:row(@"Resolution")]);
+        [settingsPanel controllerChange:-1 select:NO]; tick(); assert(runtime_output_mode() == OUTPUT_MODE_OFF); window_is(1080);
     }
 
     /* Aspect ratio: fixed at 16:9 while the game cannot change it; offered once its code is in (the next opening). */
@@ -1131,13 +1607,14 @@ int main(int argc, const char **argv) { @autoreleasepool {
     tick(); shaped(16.0 / 9);
     /* 2K + MetalFX for a 4K screen: the 2K canvas, the MetalFX output stage on, a 3840x2160 window (as far as the screen holds). */
     if (nativeResolution) {
-    pick(@"Resolution", @"2K + MetalFX upscaling (4K screens)");
+    slide(@"Resolution", @"2K (2560×1440)"); metalfx(YES);
     assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && runtime_output_size_current() == SIZE(2560, 1440) && mfxup_output_enabled());
     window_is(2160);
-    pick(@"Resolution", @"2K (2560×1440)"); assert(runtime_output_mode() == OUTPUT_MODE_NATIVE && !mfxup_output_enabled());
+    metalfx(NO); assert(runtime_output_mode() == OUTPUT_MODE_NATIVE && !mfxup_output_enabled());
     window_is(1440);
-    } else assert([menu(@"Resolution") indexOfItemWithTitle:@"2K + MetalFX upscaling (4K screens)"] < 0);
-    pick(@"Resolution", @"1080p"); assert(runtime_output_size_current() == SIZE(1920, 1080)); window_is(1080);
+    slide(@"Resolution", @"1080p");
+    } else assert(![row(@"Resolution").choices containsObject:@"2K (2560×1440)"]);
+    assert(runtime_output_size_current() == SIZE(1920, 1080)); window_is(1080);
 
     /* Switches. */
     /* Edge smoothing: off / fast (one compute pass) / MetalFX (after ishaanzee's fork, 94f13c98). */
@@ -1237,20 +1714,31 @@ int main(int argc, const char **argv) { @autoreleasepool {
     assert(switched(@"Ambient occlusion")); flip(@"Ambient occlusion", NO);
     assert(!fakeFxOn[0] && !strcmp(savedName, "graphics-effects.txt") && !strcmp(savedWord, "ao"));
     shows(@"Depth of field", @"Not in this version"); shows(@"Model detail distance (LOD)", @"Not in this version");
-    /* FXAA and sharpening (gfx/nvn/botw_finish.h): 1.4.3's rows and files; while MetalFX replaces the FXAA / upscale draw
-       the FXAA row says so (rows are made at each opening). */
-    assert(switched(@"FXAA anti-aliasing")); flip(@"FXAA anti-aliasing", NO);
-    assert(!fakeFxaa && !strcmp(savedName, "graphics-fxaa.txt") && !strcmp(savedWord, "off"));
+    /* Anti-aliasing and sharpening (gfx/nvn/botw_finish.h): 1.4.3's rows and files, the quality row following the method
+       (settings_aa_rebuild); while MetalFX replaces the FXAA / upscale draw both rows say so (rows are made at each opening). */
+    for (TOTKSettingRow *r in settingsPanel.allRows) assert(![r.title isEqualToString:@"FXAA anti-aliasing"]);
+    shows(@"Anti-aliasing method", @"FXAA"); shows(@"Anti-aliasing quality", @"Original");
+    pick(@"Anti-aliasing method", @"Off"); tick(); assert(!fakeFxaa && !fakeSmaa && !atomic_load(&g_fin_fxaa_quality));
+    assert(!strcmp(savedName, "graphics-aa-method.txt") && !strcmp(savedWord, "0"));
+    for (TOTKSettingRow *r in settingsPanel.allRows) assert(![r.title isEqualToString:@"Anti-aliasing quality"]);
+    pick(@"Anti-aliasing method", @"SMAA"); tick(); shows(@"Anti-aliasing quality", @"High"); assert(fakeSmaa && menu(@"Anti-aliasing quality").numberOfItems == 4);
+    pick(@"Anti-aliasing quality", @"Low"); assert(fakeSmaaQuality == 0 && !strcmp(savedWord, "2"));   /* the method, saved last */
+    pick(@"Anti-aliasing quality", @"Ultra"); assert(fakeSmaaQuality == 3);
+    pick(@"Anti-aliasing method", @"FXAA"); tick(); pick(@"Anti-aliasing quality", @"Quality"); assert(fakeFxaaQuality == 1 && atomic_load(&g_fin_fxaa_quality));
+    pick(@"Anti-aliasing method", @"SMAA"); tick(); assert(!atomic_load(&g_fin_fxaa_quality));   /* never alongside SMAA */
     pick(@"Sharpening", @"75%"); assert(fakeSharpen == 75 && !strcmp(savedName, "graphics-sharpen.txt") && !strcmp(savedWord, "75"));
-    press(18); fakeFxaaReplaced = 1; press(18); assert(settingsOpen && !menu(@"FXAA anti-aliasing").enabled);
-    shows(@"FXAA anti-aliasing", @"MetalFX replaces it"); assert(menu(@"Sharpening").enabled);
-    press(18); fakeFxaaReplaced = 0; press(18); assert(settingsOpen && switched(@"FXAA anti-aliasing") == NO);
-    /* "Reset to defaults" sets them back to the game's own and removes shadows.txt, graphics-effects.txt,
-       graphics-fxaa.txt and graphics-sharpen.txt. */
+    press(18); fakeFxaaReplaced = 1; press(18);
+    assert(settingsOpen && !menu(@"Anti-aliasing method").enabled && !menu(@"Anti-aliasing quality").enabled);
+    shows(@"Anti-aliasing method", @"MetalFX replaces it"); shows(@"Anti-aliasing quality", @"MetalFX replaces it"); assert(menu(@"Sharpening").enabled);
+    press(18); fakeFxaaReplaced = 0; press(18); assert(settingsOpen && menu(@"Anti-aliasing method").enabled); shows(@"Anti-aliasing quality", @"Ultra");
+    /* "Reset to defaults" sets them back to the game's own (FXAA Original; SMAA High remembered) and removes shadows.txt,
+       graphics-effects.txt, the anti-aliasing files (the older graphics-fxaa.txt too) and graphics-sharpen.txt. */
     pick(@"Shadow resolution", @"2048 per cascade"); [settingsPanel selectPage:SETTINGS_PAGE_EFFECTS]; tick();
     removedAll[0] = 0; [settingsPanel.effectsButtons[0] performClick:nil]; tick();
     assert(!runtime_shadow_res_saved() && fakeFxOn[0] && strstr(removedAll, "shadows.txt ") && strstr(removedAll, "graphics-effects.txt "));
-    assert(fakeFxaa && !fakeSharpen && strstr(removedAll, "graphics-fxaa.txt ") && strstr(removedAll, "graphics-sharpen.txt "));
+    assert(fakeFxaa && !fakeSmaa && !fakeFxaaQuality && fakeSmaaQuality == 2 && !atomic_load(&g_fin_fxaa_quality) && !fakeSharpen);
+    for (const char *const *f = (const char *const[]){"graphics-fxaa.txt ", "graphics-aa-method.txt ", "graphics-fxaa-quality.txt ",
+                                                     "graphics-smaa-quality.txt ", "graphics-sharpen.txt ", NULL}; *f; f++) assert(strstr(removedAll, *f));
     [settingsPanel selectPage:SETTINGS_PAGE_DISPLAY]; tick();
     /* The field of view (Breath of the Wild 1.9.0, the production calls of game_patches_botw.c; the stub itself:
        tests/test_botw_fov.c): 1x, as the game has it; each choice acts at once and is saved in graphics-fov.txt (x100). */
@@ -1444,7 +1932,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     /* Pages: Display, Input, User and Key bindings; the page shown last opens again. */
     press(18); assert(settingsOpen);
     [settingsPanel selectPage:SETTINGS_PAGE_DISPLAY];
-    assert(settingsPanel.rows.count == 7 && [settingsPanel.rows[0].title isEqualToString:@"Overlay"]);   /* edge smoothing, AO and anisotropy are on the effects page; the GPU keep-alive switch is on this one */
+    assert(settingsPanel.rows.count == 9 && [settingsPanel.rows[0].title isEqualToString:@"Overlay"]);   /* resolution as three rows (render size, MetalFX, upscale to); edge smoothing, AO and anisotropy are on the effects page; the GPU keep-alive switch is on this one */
     /* Every page's bottom right: 访问主页 (user 2026-11-11, was the display page's star), after the rows for a controller;
        the version stays clear of it; a result shows for a moment where the version is. */
     NSButton *starButton = settingsPanel.homeButton;
@@ -1458,7 +1946,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     settingsPanel.versionLabel.stringValue = versionText; settingsPanel.versionLabel.frame = NSMakeRect(18, 9, 230, 16);
     [settingsPanel selectPage:SETTINGS_PAGE_INPUT];
     assert(!starButton.hidden && settingsPanel.controllerTargets.lastObject == starButton);   /* every page */
-    assert(settingsPanel.rows.count == 8 + TOTK_V143 && !settingsPanel.pages[SETTINGS_PAGE_INPUT].hidden && settingsPanel.pages[SETTINGS_PAGE_DISPLAY].hidden);   /* the screenshot folder is on the 截图分享 page */
+    assert(settingsPanel.rows.count == 12 + TOTK_V143 && !settingsPanel.pages[SETTINGS_PAGE_INPUT].hidden && settingsPanel.pages[SETTINGS_PAGE_DISPLAY].hidden);   /* the screenshot folder is on the 截图分享 page */
     assert(settingsPanel.tabs.selectedSegment == SETTINGS_PAGE_INPUT);
     press(18); press(18); assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_INPUT);
 
@@ -1480,10 +1968,19 @@ int main(int argc, const char **argv) { @autoreleasepool {
     assert([settingsPanel.versionLabel.stringValue isEqualToString:@"Ver. " TOTK_GAME_VERSION " · build abc1234"]);
     /* The overlay keeps its build line too (user 2026-10-25; after PR #1210). */
     if (hudBox) { [(TOTKHudBox *)hudBox refresh]; assert([((TOTKHudBox *)hudBox).label.stringValue containsString:@"abc1234"]); }
-    [settingsPanel selectPage:SETTINGS_PAGE_EFFECTS]; tick();   /* the longest page sets the panel's height */
+    /* The Launcher that built the app comes first (user 2026-11-18: "版本号 旁边 显示 launcher的版本号（launcher版本号放第一）"). */
+    assert([hud_build_text(NULL, "abc1234") isEqualToString:@"build abc1234"] && [hud_build_text("", "abc1234") isEqualToString:@"build abc1234"]);
+    assert([hud_build_text("1.0.6", "abc1234") isEqualToString:@"Launcher 1.0.6 · build abc1234"]);
+    assert([hud_build_text("dev", "abc1234") isEqualToString:@"dev · build abc1234"]);
+    assert(!hud_build_text("1.0.6", NULL) && !hud_build_text("1.0.6", ""));
+    setenv("TOTK_LAUNCHER_VERSION", "1.0.6", 1);
+    if (hudBox) { [(TOTKHudBox *)hudBox refresh]; assert([((TOTKHudBox *)hudBox).label.stringValue containsString:@"Launcher 1.0.6 · build abc1234"]); }
+    unsetenv("TOTK_LAUNCHER_VERSION");
+    footer_spacing_probe();   /* the longest page keeps the original tight footer spacing */
+    [settingsPanel selectPage:SETTINGS_PAGE_EFFECTS]; tick();
     NSRect lastBand = [settingsPanel.rows.lastObject.control.superview convertRect:settingsPanel.rows.lastObject.control.superview.bounds toView:settingsPanel];
     NSRect version = settingsPanel.versionLabel.frame;
-    assert(NSMinX(version) <= 20 && NSMinY(version) >= 6 && NSMaxY(version) <= NSMinY(lastBand) - 6 && NSMinY(lastBand) - NSMaxY(version) <= 14);
+    assert(NSMinX(version) <= 20 && NSMinY(version) >= 6 && NSMaxY(version) <= NSMinY(lastBand) - 6);
     for (NSView *view in settingsPanel.subviews)
         if ([view isKindOfClass:NSButton.class] && NSMaxY(view.frame) <= NSMinY(lastBand))   /* below the rows only the effects page's reset and 访问主页 */
             assert(view.hidden || [settingsPanel.effectsButtons containsObject:(NSButton *)view] || view == settingsPanel.homeButton);
@@ -1634,7 +2131,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     assert([actions.itemArray.firstObject.title isEqualToString:@"E"] && ticked && ticked.tag == KEYMAP_A && jump && [actions.itemArray.lastObject.title isEqualToString:@"None (unused)"]);
     [settingsPanel menuPicked:jump]; runtime_keymap_get(&keysNow);   /* E jumps now (with Space); confirm keeps Return */
     assert(keysNow.slot[KEYMAP_X][0] == 49 && keysNow.slot[KEYMAP_X][1] == 14 && keysNow.slot[KEYMAP_A][0] == 36 && keysNow.slot[KEYMAP_A][1] == KEYMAP_NONE);
-    [settingsPanel assignInput:36 action:-1]; assert([diagram_missing(0) isEqualToString:@"No key: Confirm / Interact"]);
+    [settingsPanel assignInput:36 action:-1]; NSString *missing = diagram_missing(0);
+    if (![missing isEqualToString:@"No key: Confirm / Interact"]) fprintf(stderr, "diagram_missing(0): %s\n", missing.UTF8String);
+    assert([missing isEqualToString:@"No key: Confirm / Interact"]);
     [settingsPanel.resetButtons[0] performClick:nil]; assert(diagram_missing(0) == nil);
     settingsPanel.deviceTabs.selectedSegment = 1; [settingsPanel deviceChanged:settingsPanel.deviceTabs];
     assert(settingsPanel.keyboardDiagram.hidden && !settingsPanel.padDiagram.hidden && settingsPanel.resetButtons[0].hidden && !settingsPanel.resetButtons[1].hidden);
@@ -1686,7 +2185,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
 
     /* Chinese. */
     setenv("TOTK_UI_LANG", "zh", 1); press(18); assert(settingsOpen);
-    shows(@"分辨率", @"1080p"); shows(@"手柄类型", @"自动（未接手柄）");
+    stopped(@"分辨率", @"1080p"); assert(!switched(@"MetalFX")); stopped(@"放大到", @"窗口"); shows(@"手柄类型", @"自动（未接手柄）");
 #ifdef TOTK_GAME_V143
     shows(@"抗锯齿方式",@"SMAA");shows(@"抗锯齿质量",@"High");
     pick(@"抗锯齿方式",@"FXAA");tick();shows(@"抗锯齿质量",@"原版");
