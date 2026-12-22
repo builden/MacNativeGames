@@ -36,6 +36,7 @@ that runtime in [`games/oot`](games/oot/README.md).
 | The Legend of Zelda: Ocarina of Time | update 131072 | Mac | Playable from the title into Kokiri Forest and the village on an M4, not played through; resolution, MetalFX upscaling, frame lock and frame interpolation in the settings panel; [`games/oot`](games/oot/README.md), [install](games/oot/docs/install.md) |
 | Donkey Kong Bananza | update 458752 | Mac | Playable, early; not fully tested. Builds from a `.nup` or a dump folder, with its add-on content (Emerald Rush loads; not played through) |
 | Pokémon Pokopia | 2.0.1 | Mac | Early: plays its opening into the first area (scripted test, not fully played). |
+| Mario Kart World | 1.0.0 | Mac | Experimental port maintained in this fork; [standalone build instructions](fork/mkw/README.md) |
 | Splatoon Raiders | update 65536 | Mac | Early: boots, loads the ship hub and enters the first island; the magenta scene is fixed. Native 2K/4K scene rendering (restart required; 2K default), temporal edge smoothing and the distant-object surface-feedback fix are verified in the first island; no full play-through. The app includes a shader seed and pipeline archive. New bindings translate on demand. Builds from a `.nup` or dump folder; [`games/splr`](games/splr/README.md) |
 | Fire Emblem: Fortune's Weave | 1.1.1 (update 131072) | Mac | Community port, early; builds from a `.nup` or dump folder via MNG Launcher or `build_app.py`; live 720p/1080p/2K/4K native & MetalFX modes; [`games/fefw`](games/fefw/README.md) |
 | The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition | 1.4.3 | Mac | Early: Switch 1 saves load into the world (ten saves compared with 1.4.3, scripted) and it was played briefly by hand, not played through; resolution (up to 4K, with MetalFX) and picture ratio as in 1.4.3. Builds from its `.nup` via MNG Launcher or `build_app.py`; [docs/ns2-port.md](docs/ns2-port.md) |
@@ -290,6 +291,7 @@ Switch 2 游戏在《王国之泪》同一套运行时上运行：它们的 Ampe
 | 塞尔达传说 时之笛 | 更新 131072 | Mac | 在 M4 上从标题玩进科奇里森林和村子，没有通关；设置面板里有分辨率、MetalFX 放大、锁帧和补帧；[`games/oot`](games/oot/README.md)，[安装](games/oot/docs/install.zh-CN.md) |
 | 大金刚 Bananza | 更新 458752 | Mac | 初步可玩，早期，未完整测试。可以用 `.nup` 或导出目录打包，带追加内容（Emerald Rush 能加载，没有玩通） |
 | 宝可梦 Pokopia | 2.0.1 | Mac | 早期：能玩过开场进到第一个区域（脚本测试，没有完整玩过）。 |
+| 马力欧卡丁车 世界 | 1.0.0 | Mac | 本 fork 保留的实验性移植；[独立构建说明](fork/mkw/README.md) |
 | 喷射战士 涂击队 | 更新 65536 | Mac | 早期：能进入首个岛屿；支持原生 2K / 4K 场景渲染（重启生效，默认 2K），已回归远处物体表面反馈与画面稳定性，未完整通关；[`games/splr`](games/splr/README.md) |
 | 火焰纹章：万缕千丝 | 1.1.1（更新 131072） | Mac | 社区移植，早期；可通过 MNG Launcher 或 `build_app.py` 从 `.nup` / 导出目录打包，支持 720p/1080p/2K/4K 原生与 MetalFX 热切换；[`games/fefw`](games/fefw/README.md) |
 | 塞尔达传说 王国之泪 Nintendo Switch 2 Edition | 1.4.3 | Mac | 早期：Switch 1 的存档能读进世界（十个存档和 1.4.3 做过脚本对比），手动玩过一小段，没有通关；分辨率（最高 4K，带 MetalFX）和画面比例和 1.4.3 一样。可通过 MNG Launcher 或 `build_app.py` 用它的 `.nup` 打包；[docs/ns2-port.md](docs/ns2-port.md) |

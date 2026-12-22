@@ -1,0 +1,21 @@
+{
+  "revision": "e50c2e111dd313aa00059fdb402900254a992374",
+  "files": {
+    "runtime/movie_host.c": {
+      "path": "shared/runtime/movie_host.c",
+      "sha256": "af16d8e8d1e21b825426c50cfbf9622efc587118325c20c2e8bd439a992bade6"
+    },
+    "runtime/movie_pace.h": {
+      "path": "shared/runtime/movie_pace.h",
+      "sha256": "47994ee70bf3081e8d89c590118fc827f4d014ae7285600b2a816219a86eff82"
+    },
+    "runtime/movie_vpx.h": {
+      "path": "shared/runtime/movie_vpx.h",
+      "sha256": "196e118177577be4950f3785ca6ad38efa8d8da6d7b2b9994bf086719ee29bbf"
+    },
+    "third_party/d2r_gfx/gfx/nvn/compute_shared.h": {
+      "path": "shared/third_party/d2r_gfx/gfx/nvn/compute_shared.h",
+      "sha256": "153ebc367ac9efabc2985c55d7139fff9f5634c019cbc324247d124fcdbc0b68"
+    }
+  }
+}

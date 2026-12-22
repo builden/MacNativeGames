@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-LEFT_OUT = ('tests', 'windows_games', 'launcher')   # top-level folders no job of the Launcher reads (launcher/: the
+LEFT_OUT = ('tests', 'windows_games', 'launcher', 'fork')   # top-level folders no job of the Launcher reads (launcher/: the
 # window itself, which a release carries built, and its own Python files in Contents/Resources)
 IOS = ('games/*/ios/**', 'games/*/prebuilt/ios-arm64/**')   # a Mac Launcher builds Mac apps only
 

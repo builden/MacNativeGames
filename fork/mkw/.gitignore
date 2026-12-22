@@ -1,0 +1,7 @@
+/.venv
+/MKW_build/
+/analysis/
+/build/
+/extracted/
+/rewritten/
+/user-data/
