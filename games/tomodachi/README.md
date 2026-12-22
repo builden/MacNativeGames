@@ -12,6 +12,10 @@ interpreter, JIT, or emulator backend is used by the port.
 
 - Game: **Tomodachi Life: Living the Dream 1.0.0**, title ID `010051F0207B2000`.
   Only the identities in `assets/expected-v1.0.0.json` are accepted.
+  One additional signed NPDM variant is accepted with the same pinned program
+  modules; RomFS and Control data must still match the pinned identities.
+  Trimmed XCI images may omit one final secure-partition padding sector if all
+  contained entries remain inside the file.
 - Your own original game dump (XCI/NSP), your own keys file, and your own
   firmware/shared fonts. No game files, keys, fonts, shaders, saves, or app icons
   are included in this folder. The icon is extracted locally when packaging.

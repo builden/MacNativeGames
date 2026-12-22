@@ -1200,7 +1200,29 @@ NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *b){return (uintptr_t
 NVN(nvnBufferGetMemoryPool, NVNmemoryPool *, const NVNbuffer *b){return (void *)((const totk_buffer *)b)->pool;}
 NVN(nvnBufferGetMemoryOffset, ptrdiff_t, const NVNbuffer *b){return ((const totk_buffer *)b)->off;}
 NVN(nvnBufferGetSize, size_t, const NVNbuffer *b){return ((const totk_buffer *)b)->size;}
+#ifdef GAME_TOMODACHI
+static uint64_t guest_main_caller(void);
+// shortcut: this zero-copy backend tracks writes only; model noncoherent NVN flushes if it gains separate staging storage.
+NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *b,ptrdiff_t off,size_t size) {
+    const totk_buffer *v=(const void *)b; pool_t *p=v->pool;
+    uint64_t base=v->off<0?UINT64_MAX:(uint64_t)v->off, flush=off<0?UINT64_MAX:(uint64_t)off;
+    if(!p||!p->mem||base>p->size||flush>p->size-base) {
+        uintptr_t caller=(uintptr_t)__builtin_return_address(0);
+        die("invalid NVN buffer flush backing start: buffer=%p magic=%#x pool=%p buffer_offset=%lld buffer_size=%llu pool_size=%llu flush_offset=%lld flush_size=%zu caller=%p",(const void *)b,v->magic,(void *)p,(long long)v->off,(unsigned long long)v->size,(unsigned long long)(p?p->size:0),(long long)off,size,(const void *)caller);
+    }
+    size_t available=(size_t)(p->size-base-flush);
+    if(size>available) {
+        static _Atomic int clipped; int expected=0;
+        if(atomic_compare_exchange_strong(&clipped,&expected,1))
+            LOG("[nvn] clipped flush tail: buffer_size=%llu pool_size=%llu flush_offset=%lld requested=%zu available=%zu main+%#llx",(unsigned long long)v->size,(unsigned long long)p->size,(long long)off,size,available,(unsigned long long)guest_main_caller());
+        size=available;
+    }
+    dm_guest_write_prepare(p->mem+(size_t)(base+flush),size);
+}
+
+#else
 NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *b,ptrdiff_t off,size_t size){const totk_buffer *v=(const void *)b;if(off<0||(uint64_t)off>v->size||size>v->size-(uint64_t)off)die("invalid NVN buffer flush range");dm_guest_write_prepare((uint8_t *)h_nvnBufferMap(b)+off,size);}
+#endif
 #elif defined(GAME_UNICORN)
 typedef struct{NVNdevice *dev;pool_t *pool;int64_t off;uint64_t size;} totk_buffer_builder;
 typedef struct{uint32_t magic;pool_t *pool;int64_t off;uint64_t size;} totk_buffer;

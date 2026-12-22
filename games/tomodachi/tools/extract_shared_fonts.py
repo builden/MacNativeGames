@@ -13,10 +13,10 @@ import struct
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers import modes
 if __package__:
-    from .extract_exefs import decrypt, read_at, require, load_keys, hfs, nca_ctr_key
+    from .extract_exefs import decrypt, read_at, require, load_keys, hfs, nca_ctr_key, xci_partitions
     from .extract_romfs import index_romfs
 else:
-    from extract_exefs import decrypt, read_at, require, load_keys, hfs, nca_ctr_key
+    from extract_exefs import decrypt, read_at, require, load_keys, hfs, nca_ctr_key, xci_partitions
     from extract_romfs import index_romfs
 
 FIRMWARE = Path.home() / 'Library/Application Support/Ryujinx/bis/system/Contents/registered'
@@ -65,9 +65,7 @@ def xci_data_ncas(xci, keys):
     """title ID -> offset of each data NCA in the card's system update partition."""
     found = {}
     with xci.open('rb') as f:
-        require(read_at(f, 0x100, 4) == b'HEAD', 'Not a game card image (XCI)')
-        root = struct.unpack('<Q', read_at(f, 0x130, 8))[0]
-        update = [e for e in hfs0_entries(f, root) if e[0] == 'update']
+        update = [e for e in xci_partitions(f, xci.stat().st_size) if e[0] == 'update']
         require(update, 'The game card image has no system update partition')
         for name, offset, size in hfs0_entries(f, update[0][1]):
             if not name.endswith('.nca') or name.endswith('.cnmt.nca'):
