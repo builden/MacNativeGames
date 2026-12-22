@@ -25,7 +25,8 @@ def kept_games():
     from build_app import NS2
     # build_app imports every NS2 profile's expected values, even when the selected game is another port.
     return sorted({folder for game in GAMES for folder in GAME_FOLDERS[game]}
-                  | {str(profile['folder'].relative_to(REPO / 'games')) for profile in NS2.values()})
+                  | {str(profile['folder'].relative_to(REPO / 'games')) for profile in NS2.values()}
+                  | {'common'})
 
 
 def game_folders(commit='HEAD'):

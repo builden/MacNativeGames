@@ -61,6 +61,9 @@
 #include "../third_party/d2r_gfx/gfx/nvn/totk_contrib_upload.h"   /* the shader inbox: the 着色器贡献 page (contrib_tab.h) */
 #include "keyboard_map.h"    /* the keyboard and mouse layout */
 #include "controller_map.h"  /* the controller layout */
+#ifdef MNG_SHARED_USERS
+#include "../../common/users.h"
+#endif
 
 /* A number in one of the setting files next to controls.txt (runtime_setting_save / runtime_setting_word). */
 static void settings_save_int(const char *name, int value, const char *what) {
@@ -875,7 +878,7 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
 #endif
 #if SETTINGS_HAS_USERS
  /* The user page's bottom right: name a new user in the game's text bar. */
- NSButton *addUser=[NSButton buttonWithTitle:settings_text("添加用户…","Add User…") target:self action:@selector(addUser:)];
+ NSButton *addUser=[NSButton buttonWithTitle:getenv("MNG_USERS_DIR")?settings_text("管理用户…","Manage Users…"):settings_text("添加用户…","Add User…") target:self action:@selector(addUser:)];
  addUser.controlSize=NSControlSizeSmall;addUser.font=[NSFont systemFontOfSize:11];addUser.refusesFirstResponder=YES;[addUser sizeToFit];
  addUser.frame=NSMakeRect(0,5,addUser.frame.size.width,24);addUser.wantsLayer=YES;[self addSubview:addUser];
  self.userButtons=@[addUser];
@@ -1026,6 +1029,9 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
    game's own keyboards); the user is kept, and the panel comes back with the users read again. */
 -(void)addUser:(NSButton *)button{
  (void)button;settings_pointer_used();
+#ifdef MNG_SHARED_USERS
+ if(getenv("MNG_USERS_DIR")){settings_show(0);mng_users_manage();settings_show(1);return;}
+#endif
  __weak TOTKSettingsPanel *weak=self;
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
   RuntimeTextRequest req={TOTK_UI("给新用户取名（最多 10 个字；回车确认，Esc 取消）","Name the new user (at most 10 characters; Return confirms, Escape cancels)"),"",10,1,0,0,0};
