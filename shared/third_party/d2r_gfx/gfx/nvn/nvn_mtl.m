@@ -47998,6 +47998,8 @@ static int tex_mirrored(const tex_t *t) {
     return 1;
 }
 static int tex_check_once(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_TEX_CHECK_ONCE"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("TOTK_TEX_CHECK_ONCE=0：CPU 池贴图每次取用都查是否被改写（旧行为）"); } return v; }
+/* Writes after the upload snapshot must still be checked on the next use. */
+static void pkg_mark_uploaded(NvPkg *pk, uint64_t stamp) { pk->stamp = stamp; pk->seen = stamp; }
 static id<MTLTexture> tex_mtl(const tex_t *ct) {
     tex_t *t = (tex_t *)ct;
     if (!t || !t->serial) return nil;
@@ -48043,7 +48045,7 @@ static id<MTLTexture> tex_mtl(const tex_t *ct) {
             }
             TILELOG(t, "re-upload from the pool bytes");
             uint64_t st; reup_key nk; g_mip_nodrop = pk->owned; id<MTLTexture> nt = pkg_upload(t, &st, &nk); g_mip_nodrop = 0;   // 池内容变了（流式素材写进同一存储）：换新贴图，在途绘制仍读旧的 | Pool content changed (streamed assets written into the same storage): switch to a new texture; in-flight draws still read the old one
-            if (nt) { id<MTLTexture> old = pk->tex; pk->tex = nt; reup_retire(old, &pk->key); pk->key = nk; if (pk->hashed) pk->chash = h; ser_bump(t->serial); pk->stamp = st; pk->seen = nvn_dirty_now(); g_pkg_reuploads++; if (dirtycheck()) pk->hash = full_hash(t->mem, t->L.size); }
+            if (nt) { id<MTLTexture> old = pk->tex; pk->tex = nt; reup_retire(old, &pk->key); pk->key = nk; if (pk->hashed) pk->chash = h; ser_bump(t->serial); pkg_mark_uploaded(pk, st); g_pkg_reuploads++; if (dirtycheck()) pk->hash = full_hash(t->mem, t->L.size); }
             return pk->tex;
         }
         TILELOG(t, "first upload from the pool bytes");
@@ -48051,7 +48053,7 @@ static id<MTLTexture> tex_mtl(const tex_t *ct) {
         pk->lo = (uintptr_t)t->mem; pk->hi = pk->lo + t->L.size;
         pk->tex = pkg_upload(t, &pk->stamp, &pk->key);
         if (!pk->tex) return nil;
-        pk->seen = nvn_dirty_now(); g_pkg_uploads++; if (dirtycheck()) pk->hash = full_hash(t->mem, t->L.size);
+        pkg_mark_uploaded(pk, pk->stamp); g_pkg_uploads++; if (dirtycheck()) pk->hash = full_hash(t->mem, t->L.size);
         serial_put(t->serial, pk);
         pk->owned = gpu_owned(t->serial);   // after it is in the table: a later mark finds it there (pkg_owned_locked)
         if ((pk->hashed = pkg_hashed(t))) { pk->chash = pkg_hash(t->mem, t->L.size); pk->csub = g_sub_serial; }
@@ -49572,7 +49574,13 @@ static __unsafe_unretained NvProg *prog_get(const prog_t *cp) {   // 只在提�
     NvProg *o = [NvProg new];
     for (unsigned i = 0; i < p->nstage; i++) {
         const uint8_t *control=p->sd[i].control;uint32_t length=0,nvn_stage=0;
-        if (!control || !p->sd[i].data) MDIE("null TOTK shader binary");
+        if (!control || !p->sd[i].data) {
+            /* Without a stage id, suppress the whole program through the existing missing-stage path. */
+            o->missing = 0x3f;
+            for (int j = 0; j < 6; j++) o->sh[j] = nil;
+            static int reported; if (reported++ < 8) MLOG("[shader-miss] null shader entry %u/%u ctl=%p data=%#llx serial=%llu; skipping program", i, p->nstage, control, (unsigned long long)p->sd[i].data, (unsigned long long)p->serial);
+            break;
+        }
         memcpy(&length,control+0x704,4);memcpy(&nvn_stage,control+0x714,4);
         if (!length || length>16*1024*1024) MDIE("invalid TOTK shader code length %u",length);
         // Host NVN GPU addresses are CPU addresses (MemoryPoolGetBufferAddress).
@@ -49580,7 +49588,15 @@ static __unsafe_unretained NvProg *prog_get(const prog_t *cp) {   // 只在提�
         CC_SHA256_Update(&ctx,(const void *)(uintptr_t)p->sd[i].data,length);CC_SHA256_Final(md,&ctx);
         char key[65];for(unsigned j=0;j<32;j++)snprintf(key+2*j,3,"%02x",md[j]);
         // TOTK: stage from control+0x714 (0 vertex, 1 fragment, 5 compute); translation answered from the bound state.
-        int st=(int)nvn_stage;if(st!=0&&st!=1&&st!=5)MDIE("TOTK shader %s: unsupported NVN stage %u",key,nvn_stage);
+        int st=(int)nvn_stage;
+        if (st == NVN_SHADER_STAGE_GEOMETRY) {
+            /* shortcut: skip the whole program because Metal has no geometry translation here; replace when one exists. */
+            o->missing |= 1 << st;
+            for (int j = 0; j < 6; j++) o->sh[j] = nil;
+            static int once; if (!once++) MLOG("[shader-miss] NVN geometry shader %s has no Metal translation; skipping its draws", key);
+            break;
+        }
+        if(st!=0&&st!=1&&st!=5)MDIE("TOTK shader %s: unsupported NVN stage %u",key,nvn_stage);
         if (getenv("TOTK_CS_PROBE")) { static int nd; if (nd++ < 6) { char b[4096]; size_t o = 0; const uint8_t *cd = (const uint8_t *)(uintptr_t)p->sd[i].data;
             for (int k = 0x6c0; k < 0x880; k += 4) { uint32_t w; memcpy(&w, control + k, 4); if (w) o += snprintf(b + o, sizeof b - o, " %03x:%x", k, w); }
             o += snprintf(b + o, sizeof b - o, " | code:"); for (int k = 0; k < 0x30; k += 4) { uint32_t w; memcpy(&w, cd + k, 4); o += snprintf(b + o, sizeof b - o, " %x", w); }
@@ -51047,6 +51063,12 @@ static id<MTLTexture> tex_type_view(id<MTLTexture> base, MTLTextureType want) {
     id<MTLTexture> v = [g_type_views objectForKey:base];
     if (v && v.textureType == want) return v;
     if (v) defer_obj_unref(v);   // another type requested: earlier encoded draws may still use the old view
+    /* Metal aborts on incompatible texture-type views; this port only adapts 2D and 2D-array resources. */
+    if (!((base.textureType == MTLTextureType2D && want == MTLTextureType2DArray) ||
+          (base.textureType == MTLTextureType2DArray && want == MTLTextureType2D))) {
+        static int rejected; if (rejected++ < 8) MLOG("[texture-type-view] unsupported %lu -> %lu; leaving source texture bound", (unsigned long)base.textureType, (unsigned long)want);
+        return nil;
+    }
     v = [base newTextureViewWithPixelFormat:base.pixelFormat textureType:want levels:NSMakeRange(0, base.mipmapLevelCount) slices:NSMakeRange(0, 1)];
     if (!v) { RED_ONCE(46, "贴图类型视图建不出（%lu → %lu）", (unsigned long)base.textureType, (unsigned long)want); return nil; }
     [g_type_views setObject:v forKey:base];
@@ -57639,6 +57661,34 @@ int mtl_probe_compressed_alias(void) {
     return checked;
 }
 
+/* A CPU write after the upload snapshot must remain visible to the next GPU read. */
+static int probe_upload_write_during_publication(void) {
+    enum { W = 256, H = 64 }; size_t size = W * H;
+    uint8_t *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED) MDIE("upload publication probe mmap");
+    memset(mem, 0x11, size);
+    pool_t pool = {.mem = mem, .size = size, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    tex_t t = {0}; t.serial = 0xfffffd20; t.pool = &pool; t.mem = mem;
+    t.d = (nvn_texdesc){.width = W, .height = H, .depth = 1, .levels = 1, .target = 1, .format = 1, .flags = NVN_TEXTURE_FLAGS_LINEAR};
+    nvn_tex_layout(&t.d, &t.L);
+    if (t.L.size != size) MDIE("upload publication probe layout");
+    mtl_pool_add(mem, size); nvn_dirty_add_range(mem, size);
+    op_hdr end = {OP_END, 8}; id<MTLBuffer> rb = probe_buf(W);
+    mtl_sub_begin(); mtl_exec((const uint8_t *)&end); (void)tex_mtl(&t); mtl_sub_commit(); mtl_finish();
+    NvPkg *pk = (__bridge NvPkg *)serial_ptr(t.serial);
+    if (!pk) MDIE("upload publication probe missing texture");
+    uint64_t stamp = pk->stamp;
+    dm_guest_write_prepare(mem, 1); mem[0] = 0x77;
+    if (!nvn_dirty_since(mem, size, stamp)) MDIE("upload publication probe did not record the CPU write");
+    /* The write landed after the upload snapshot, before the uploaded state was published. */
+    pkg_mark_uploaded(pk, stamp);
+    mtl_sub_begin(); mtl_exec((const uint8_t *)&end); id<MTLTexture> tex = tex_mtl(&t);
+    enc_b_copy_texture_buffer(blit(), tex, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(W, 1, 1), rb, 0, W, W);
+    mtl_sub_commit(); mtl_finish();
+    if (((uint8_t *)rb.contents)[0] != 0x77) MDIE("upload publication lost a concurrent CPU write");
+    mtl_tex_release(&t); mtl_pool_del(mem); nvn_dirty_remove_range(mem); mtl_finish(); res_remove(rb); munmap(mem, size);
+    return 1;
+}
 /* CPU-visible linear-render-target textures contain ordinary pool data until the GPU writes them.
    Exercise both water-height formats, cold sampling, a CPU texel update, and subsequent GPU rendering. */
 static int probe_readback_shared_page(void) {
@@ -57709,7 +57759,7 @@ int mtl_probe_linear_rt_upload(void) {
         for(NSUInteger i=0;i<W*H*bpp/2;i++){int want=expected[mode?i%4:0];if(abs((int)got[i]-want)>1)MDIE("linear-rt GPU render mode%d component%lu: %u != %d",mode,i,got[i],want);checked++;}
         memset(&R,0,sizeof R);mtl_tex_release(&t);mtl_pool_del(mem);nvn_dirty_remove_range(mem);mtl_finish();res_remove(rb);munmap(mem,size);free(pixels);
     }
-    return checked + probe_readback_shared_page();
+    return checked + probe_readback_shared_page() + probe_upload_write_during_publication();
 }
 
 /* Reproduce unused descriptor slots holding the old texture after streaming replaces its storage. */

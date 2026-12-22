@@ -27,7 +27,10 @@ def check_exefs(work):
     expected = json.loads((HERE / "assets/expected-v1.0.0.json").read_text())
     manifest = json.loads((work / "extraction-manifest.json").read_text())
     actual = {row["name"]: row["sha256"] for row in manifest["files"]}
-    if len(actual) != len(manifest["files"]) or actual != expected["exefs_sha256"]:
+    allowed = expected["exefs_sha256"].copy()
+    if actual.get("main.npdm") in expected.get("additional_npdm_sha256", []):
+        allowed["main.npdm"] = actual["main.npdm"]
+    if len(actual) != len(manifest["files"]) or actual != allowed:
         raise ValueError("Unknown executable build; only the pinned Tomodachi 1.0.0 is supported")
     for name, digest in actual.items():
         verified_file(work / "exefs" / name, digest)
@@ -57,7 +60,8 @@ def prepare_control(source, keys_path, work, expected):
         with image.open("rb") as stream:
             stream.seek(rows[0]["offset"])
             (folder / "control.nacp").write_bytes(stream.read(0x4000))
-    verified_file(folder / "control.nacp", expected["control_nacp_sha256"])
+        verified_file(folder / "control.nacp", expected["control_nacp_sha256"])
+        shutil.copy2(image, folder / "romfs.bin")
 
 
 def prepare(source, keys, work, *, romfs=False, resume=False):

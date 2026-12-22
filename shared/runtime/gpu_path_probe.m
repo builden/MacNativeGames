@@ -76,7 +76,7 @@ void runtime_gpu_path_probe(const char *which) {
 #if defined(GAME_MVDK)
         !strcmp(which, "probe-gpu-linear-rt") ? "CPU-loaded linear-render-target height textures: cold upload, CPU texel update, GPU rendering retained across dirty pool writes" :
 #elif defined(GAME_TOMODACHI)
-        !strcmp(which, "probe-gpu-linear-rt") ? "CPU-loaded linear render targets; GPU readback across shared-page neighbour writes, genuine CPU texture edits, and memory pool reuse" :
+        !strcmp(which, "probe-gpu-linear-rt") ? "CPU-loaded linear render targets; GPU readback across shared-page neighbour writes, CPU edits, upload publication races, and memory pool reuse" :
 #else
         !strcmp(which, "probe-gpu-linear-rt") ? "CPU-loaded linear-render-target height textures: cold upload, CPU texel update, GPU rendering retained across dirty pool writes" :
 #endif

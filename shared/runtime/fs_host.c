@@ -2028,6 +2028,14 @@ static unsigned query_mount_system_data(size_t *out, uint64_t data_id) {
 #endif
 #endif
 #endif
+#ifdef GAME_TOMODACHI
+static unsigned free_space(int64_t *out, const char *path) {
+    (void)path;
+    if (!out) return R_INVALID_ARGUMENT;
+    *out = 256LL << 20;
+    return 0;
+}
+#endif
 void *runtime_fs_host_override(const char *name) {
     static const struct { const char *name; void *fn; } map[] = {
 #if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
@@ -2189,7 +2197,9 @@ void *runtime_fs_host_override(const char *name) {
         {"_ZN2nn2fs20ReadCacheStorageListEPiPNS0_16CacheStorageInfoENS0_22CacheStorageListHandleEi", read_cache_list},
         {"_ZN2nn2fs21CloseCacheStorageListENS0_22CacheStorageListHandleE", close_cache_list},
         {"_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", set_priority},
-#if defined(GAME_MVDK) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
+#if defined(GAME_TOMODACHI)
+        {"_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", free_space},
+#elif defined(GAME_MVDK) || defined(GAME_WONDER)
 #elif defined(GAME_LM3)
         {"_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", save_exists_own}, {"_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", ensure_save},
         {"_ZN2nn2fs12SetAllocatorEPFPvmEPFvS1_mE", set_allocator},
