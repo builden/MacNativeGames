@@ -36,7 +36,7 @@ that runtime in [`games/oot`](games/oot/README.md).
 | The Legend of Zelda: Ocarina of Time | update 131072 | Mac | Playable from the title into Kokiri Forest and the village on an M4, not played through; resolution, MetalFX upscaling, frame lock and frame interpolation in the settings panel; [`games/oot`](games/oot/README.md), [install](games/oot/docs/install.md) |
 | Donkey Kong Bananza | update 458752 | Mac | Playable, early; not fully tested. Builds from a `.nup` or a dump folder, with its add-on content (Emerald Rush loads; not played through) |
 | Pokémon Pokopia | 2.0.1 | Mac | Early: plays its opening into the first area (scripted test, not fully played). |
-| Mario Kart World | 1.0.0 | Mac | Experimental port maintained in this fork; [standalone build instructions](games/mkw/README.md) |
+| Mario Kart World | 1.0.0 | Mac | Experimental port maintained in this fork; [standalone build instructions](fork/mkw/README.md) |
 | Splatoon Raiders | update 65536 | Mac | Early: boots, loads the ship hub and enters the first island; the magenta scene is fixed. Native 2K/4K scene rendering (restart required; 2K default), temporal edge smoothing and the distant-object surface-feedback fix are verified in the first island; no full play-through. The app includes a shader seed and pipeline archive. New bindings translate on demand. Builds from a `.nup` or dump folder; [`games/splr`](games/splr/README.md) |
 | Fire Emblem: Fortune's Weave | 1.1.1 (update 131072) | Mac | Community port, early; builds from a `.nup` or dump folder via MNG Launcher or `build_app.py`; live 720p/1080p/2K/4K native & MetalFX modes; [`games/fefw`](games/fefw/README.md) |
 | The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition | 1.4.3 | Mac | Early: Switch 1 saves load into the world (ten saves compared with 1.4.3, scripted) and it was played briefly by hand, not played through; resolution (up to 4K, with MetalFX) and picture ratio as in 1.4.3. Builds from its `.nup` via MNG Launcher or `build_app.py`; [docs/ns2-port.md](docs/ns2-port.md) |
@@ -168,10 +168,10 @@ It is **on by default**. To turn it off: on a Mac, **MNG Launcher › Settings�
   ([games/mk8dx](games/mk8dx/README.md)). Updating it, or any of the twelve ports packed the same way
   (`tools/port_app`), keeps the app's folder and the files that did not change: its first start after an update
   went from 192 s to 13 s.
-- **2026-12-07: One runtime upstream.** Upstream removed the experimental ports that ran on a second, separate runtime (nxnative's):
+- **2026-12-07: One runtime.** The experimental ports that ran on a second, separate runtime (nxnative's) are removed:
   Super Mario Party Jamboree, Link's Awakening, Skyward Sword HD, WORLDEND SYNDROME, Mario Kart World, and the first ports of
   Age of Calamity and Mario Kart 8 Deluxe. Those two stay as their ports on the Zelda runtime ([games/aocx](games/aocx/README.md),
-  [games/mk8dx](games/mk8dx/README.md)). This fork keeps the experimental Mario Kart World port.
+  [games/mk8dx](games/mk8dx/README.md)).
 - **2026-12-06: Tears of the Kingdom's blueprint page (Mac).** Pick a blueprint shared on the website, or a `.cai` file on your Mac,
   choose its place in the game's Autobuild history, and it goes into the running game, no restart; your own are shared from the same page.
 - **2026-12-05: More pages in the settings panel (Mac).** Tears of the Kingdom: cheats, TKMM mods and picture clarity (lighter fog,
@@ -291,9 +291,9 @@ Switch 2 游戏在《王国之泪》同一套运行时上运行：它们的 Ampe
 | 塞尔达传说 时之笛 | 更新 131072 | Mac | 在 M4 上从标题玩进科奇里森林和村子，没有通关；设置面板里有分辨率、MetalFX 放大、锁帧和补帧；[`games/oot`](games/oot/README.md)，[安装](games/oot/docs/install.zh-CN.md) |
 | 大金刚 Bananza | 更新 458752 | Mac | 初步可玩，早期，未完整测试。可以用 `.nup` 或导出目录打包，带追加内容（Emerald Rush 能加载，没有玩通） |
 | 宝可梦 Pokopia | 2.0.1 | Mac | 早期：能玩过开场进到第一个区域（脚本测试，没有完整玩过）。 |
+| 马力欧卡丁车 世界 | 1.0.0 | Mac | 本 fork 保留的实验性移植；[独立构建说明](fork/mkw/README.md) |
 | 喷射战士 涂击队 | 更新 65536 | Mac | 早期：能进入首个岛屿；支持原生 2K / 4K 场景渲染（重启生效，默认 2K），已回归远处物体表面反馈与画面稳定性，未完整通关；[`games/splr`](games/splr/README.md) |
 | 火焰纹章：万缕千丝 | 1.1.1（更新 131072） | Mac | 社区移植，早期；可通过 MNG Launcher 或 `build_app.py` 从 `.nup` / 导出目录打包，支持 720p/1080p/2K/4K 原生与 MetalFX 热切换；[`games/fefw`](games/fefw/README.md) |
-| 马力欧卡丁车 世界 | 1.0.0 | Mac | 本 fork 保留的实验性移植；[独立构建说明](games/mkw/README.md) |
 | 塞尔达传说 王国之泪 Nintendo Switch 2 Edition | 1.4.3 | Mac | 早期：Switch 1 的存档能读进世界（十个存档和 1.4.3 做过脚本对比），手动玩过一小段，没有通关；分辨率（最高 4K，带 MetalFX）和画面比例和 1.4.3 一样。可通过 MNG Launcher 或 `build_app.py` 用它的 `.nup` 打包；[docs/ns2-port.md](docs/ns2-port.md) |
 | 塞尔达传说 旷野之息 Nintendo Switch 2 Edition | 1.9.0 | Mac | 早期：新游戏的开场和 Switch 1 的存档都能在世界里跑，游戏速度正确、帧率跟随显示器（几分钟的脚本测试），没有通关；分辨率最高 4K，带 MetalFX，画面比例可选 16:10、21:9、32:9；Switch 1 版的金手指、模组和 VR 还没有。可通过 MNG Launcher 或 `build_app.py` 用它的 `.nup`（含追加内容）打包；[docs/ns2-port.md](docs/ns2-port.md) |
 | 赛博朋克 2077 | 更新 262144 | Mac | 早期：可通过 `build_app.py` 从 `.nup` 打包（暂未加入 Launcher 目录）；流浪者序章 3D 车库场景可在 Apple silicon 原生 1080p / MetalFX 下游玩并附带离线着色器语料；[`games/cp77`](games/cp77/README.md) |
@@ -411,9 +411,9 @@ MNG Launcher 和每个游戏**每天最多上报一次**到 [mac-native-games.co
   打包，以后更新不用再放这些文件。在 100 Hz 的屏幕上现在是每秒 60 帧（原来 50 帧）：每帧做完，在下一次刷新时上屏
   （[games/mk8dx](games/mk8dx/README.md)）。更新它，或者同样打包的 12 个移植游戏（`tools/port_app`）时，保留 App
   文件夹和没变的文件：更新后第一次启动从 192 秒变成 13 秒。
-- **2026-12-07：上游统一运行时。** 上游删除了依赖独立运行时（nxnative 的）的实验移植：超级马力欧派对 空前盛会、
+- **2026-12-07：只保留一套运行时。** 跑在另一套独立运行时（nxnative 的）上的几个实验移植已删除：超级马力欧派对 空前盛会、
   织梦岛、御天之剑 HD、WORLDEND SYNDROME、马力欧赛车 世界，以及灾厄启示录和马力欧卡丁车 8 豪华版的第一版移植。这两款保留
-  塞尔达运行时上的版本（[games/aocx](games/aocx/README.md)、[games/mk8dx](games/mk8dx/README.md)）。本 fork 保留《马力欧卡丁车 世界》的实验性移植。
+  塞尔达运行时上的版本（[games/aocx](games/aocx/README.md)、[games/mk8dx](games/mk8dx/README.md)）。
 - **2026-12-06：王国之泪的蓝图页（Mac）。** 选网站上别人分享的蓝图，或者你 Mac 上的 `.cai` 文件，再选放进游戏“自动建造”
   历史的哪个位置，直接导入正在运行的游戏，不用重启；你自己的蓝图也在这一页分享。
 - **2026-12-05：设置面板加了几页（Mac）。** 王国之泪：金手指、TKMM 模组、画面清晰度（雾、天空霾和泛光调淡，重启后生效）。

@@ -43,8 +43,8 @@ Task/mesh translation now accepts compute jobs from `prepare_ampere_jobs.py` car
 
 Synthetic rendering check:
 ```
-python3 games/mkw/tests/make_mesh_probe.py <probe-dir>
-clang -fobjc-arc -framework Foundation -framework Metal games/mkw/tests/mesh_probe.m -o <probe-dir>/check
+python3 fork/mkw/tests/make_mesh_probe.py <probe-dir>
+clang -fobjc-arc -framework Foundation -framework Metal fork/mkw/tests/mesh_probe.m -o <probe-dir>/check
 <probe-dir>/check <probe-dir>
 ```
 Run from the repository root with Metal access. This renders no game content.

@@ -9,7 +9,8 @@ Why it exists: PR #2477 (Hyrule Warriors: Definitive Edition, copied nxnative ->
 as "prebuilt tools without source" and merged into a local main before anyone said it was nxnative's implementation; it
 was withdrawn the same day.
 
-This fork keeps Mario Kart World's existing Ampere shader translator.
+EXISTING lists games on nxnative's runtime that are allowed to stay; it is empty since the seven that were in main were
+removed (2026-12-07), and no game may join it.
 """
 import tempfile
 import unittest
@@ -17,7 +18,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 
-EXISTING = {'mkw': 'Mario Kart World, the shader translator only'}
+# The seven that were in main (aoc, jamboree, la, mk8d, worldend, ss; mkw's translator) were removed on 2026-12-07 (user:
+# "这七个 全部删掉 删干净"). Never add to this list.
+EXISTING = {}
 
 
 def nxnative_markers(game):

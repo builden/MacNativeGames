@@ -14,7 +14,7 @@ sys.path.insert(0, str(REPO))
 
 from tools.port_app import adapter  # noqa: E402
 
-COPIED = ('ori', 'mvdk', 'wonder', 'mkw')   # the ports that build in a copy of their folder
+COPIED = ('ori', 'mvdk', 'wonder')   # the ports that build in a copy of their folder
 
 
 def outside_links(game):
@@ -64,7 +64,7 @@ class CopyLinks(unittest.TestCase):
 
     def test_the_copying_builds_call_it(self):
         self.assertIn('adapter.resolve_outside_links(source, tree, skip=GENERATED)', (REPO / 'games/ori/build.py').read_text())
-        for game in ('mvdk', 'wonder', 'mkw'):
+        for game in ('mvdk', 'wonder'):
             self.assertIn('resolve_outside_links(GAME_DIR, tree,', (REPO / f'games/{game}/scripts/build_{game}.py').read_text())
 
 
