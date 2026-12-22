@@ -14,6 +14,7 @@
    Patches come from <work>/patches (scripts/prepare_patches.py); a missing one is left out and the
    window says so. */
 #import <Cocoa/Cocoa.h>
+#include "../runtime/exit_reason.h"   /* every way out says why */
 #include "../runtime/game_version.h"   /* GAME_FOLDER / GAME_NAME: the per-game names every port shares */
 #include <errno.h>
 #include <string.h>
@@ -110,7 +111,7 @@ static NSString *screen_name(NSScreen *s) { return s.localizedName ?: @"?"; }
     self.hud = [NSButton checkboxWithTitle:T("Mostrar FPS y resolución (tecla 1 lo oculta)", "Show FPS and resolution (key 1 hides it)") target:self action:@selector(changed:)];
     self.note = [NSTextField wrappingLabelWithString:@""]; self.note.textColor = NSColor.secondaryLabelColor; self.note.font = [NSFont systemFontOfSize:11];
     self.play = [NSButton buttonWithTitle:T("Jugar", "Play") target:self action:@selector(start:)]; self.play.keyEquivalent = @"\r";
-    NSButton *quit = [NSButton buttonWithTitle:T("Salir", "Quit") target:NSApp action:@selector(terminate:)]; quit.keyEquivalent = @"\033";
+    NSButton *quit = [NSButton buttonWithTitle:T("Salir", "Quit") target:self action:@selector(quitButton:)]; quit.keyEquivalent = @"\033";
 
     NSGridView *grid = [NSGridView gridViewWithViews:@[
         @[[self label:T("Preset", "Preset")], self.preset],
@@ -228,7 +229,8 @@ static NSString *screen_name(NSScreen *s) { return s.localizedName ?: @"?"; }
 - (void)start:(id)sender { (void)sender; [self save]; self.launch = YES; [NSApp stop:nil]; [self.window orderOut:nil];
     NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
     [NSApp postEvent:e atStart:YES]; }
-- (void)windowWillClose:(NSNotification *)n { (void)n; if (!self.launch) { [self save]; [NSApp terminate:nil]; } }
+- (void)quitButton:(id)sender { (void)sender; mng_quit("exit-settings-quit", "the settings window's Quit button"); }
+- (void)windowWillClose:(NSNotification *)n { (void)n; if (!self.launch) { [self save]; mng_quit("exit-settings-close", "the settings window was closed without starting the game"); } }
 @end
 
 static void fail(NSString *s) {
@@ -263,7 +265,7 @@ int main(int argc, char **argv) {
         BOOL wantWindow = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0;   /* hold Option to change settings */
         if (wantWindow) {
             Launcher *l = [Launcher new]; NSApp.delegate = l;
-            [NSApp run];
+            mng_quit_watch(); [NSApp run];
             if (!l.launch) return 0;
         }
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -331,8 +333,11 @@ int main(int argc, char **argv) {
            frame 0 with no present (CHANGELOG, stage 3). The Makefile's boot target sets it too. */
         setenv("TOTK_FREE_CORES", "1", 1);
         setenv("TOTK_GPU_ALLOW_SUBMIT", "1", 1); setenv("TOTK_GPU_WIDEN", "1", 1); setenv("TOTK_GPU_BLOCKRT", "1", 1);
-        setenv("TOTK_GPU_MIDCLEAR", "1", 1); setenv("TOTK_GPU_BUDGET_MB", "5000", 1);
+        setenv("TOTK_GPU_MIDCLEAR", "1", 1);
         setenv("DM_PRESENT_LINK_FALLBACK", "1", 1);   // keep presenting when macOS pauses the display link for a window it thinks covered
+        /* The game runs from the work folder, where no Info.plist lies above it (shared/runtime/crash_log.h crash_find_commit) */
+        NSString *commit = [NSBundle.mainBundle objectForInfoDictionaryKey:@"MNGSourceCommit"];
+        if ([commit isKindOfClass:NSString.class] && commit.length) setenv("TOTK_SOURCE_COMMIT", commit.UTF8String, 1);
         setenv("TOTK_SLOT_OWNER", "user", 1); setenv("TOTK_SLOT_PURPOSE", "player", 1);
         unsetenv("TOTK_HEADLESS");
         { NSString *cmds = [data stringByAppendingPathComponent:@"input.txt"]; FILE *cf = fopen(cmds.fileSystemRepresentation, "w"); if (cf) fclose(cf);

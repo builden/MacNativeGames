@@ -279,7 +279,11 @@ def prepare_work(work, python, logs):
     the time of this copy, so make rebuilds what changed even when the checkout is older than the last build's objects."""
     tree = work / 'mkw'
     tree.mkdir(parents=True, exist_ok=True)
-    excludes = [f'--exclude=/{name}' for name in ('extracted', 'rewritten', 'build', 'analysis', '.venv', 'MKW_build')]
+    sys.path.insert(0, str(GAME_DIR.parents[1]))
+    from tools.port_app import adapter
+    generated = ('extracted', 'rewritten', 'build', 'analysis', '.venv', 'MKW_build')
+    links = adapter.resolve_outside_links(GAME_DIR, tree, skip=generated)
+    excludes = [f'--exclude=/{name}' for name in (*generated, *links)]
     run(['rsync', '-rlpD', '--checksum', '--exclude=__pycache__', '--exclude=*.app/', *excludes, f'{GAME_DIR}/', f'{tree}/'],
         logs / 'sources.log')
     venv = work / 'venv'

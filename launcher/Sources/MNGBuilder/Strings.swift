@@ -121,14 +121,34 @@ enum T {
         case "totk": return s("Drop the base game (XCI or NSP) and the 1.4.3 update (NSP); an NSP base also needs your unpacked firmware folder.", "拖入游戏本体（XCI 或 NSP）和 1.4.3 更新（NSP）；本体是 NSP 时还要解开的固件文件夹。")
         case "botw": return s("Drop the 1.6.0 card image (XCI), or the base NSP with the 1.9.0 update and its DLC, and a firmware or shared-fonts folder.", "拖入 1.6.0 卡带（XCI），或本体 NSP 加 1.9.0 更新和 DLC，再加固件或系统字体文件夹。")
         case "oot": return s("Drop the Switch 2 dump folder (or the .nup package) and a shared-fonts folder.", "拖入 Switch 2 的游戏文件夹（或 .nup 包）和系统字体文件夹。")
+        case "fefw": return s("Drop the .nup package, or the Switch 2 dump folder with its updates/ folder.", "拖入 .nup 包，或带 updates/ 文件夹的 Switch 2 游戏文件夹。")
         case "odyssey": return s("Drop the game with update 1.3.0 or 1.4.1 (a combined XCI or NSP, or the base NSP and the update NSP), and your firmware or the shared-fonts folder of an earlier build.", "拖入带 1.3.0 或 1.4.1 更新的游戏（合并的 XCI 或 NSP，或本体 NSP 加更新 NSP），以及固件或以前打包留下的系统字体文件夹。")
         case "eow": return s("Drop the base game (XCI or NSP), the 1.1.0 update (NSP), and your firmware or the shared-fonts folder of an earlier build.", "拖入游戏本体（XCI 或 NSP）、1.1.0 更新（NSP），以及固件或以前打包留下的系统字体文件夹。")
         case "acnh": return s("Drop the base game (NSP), the 3.0.3 update (NSP), any of the three add-ons, and your firmware or the shared-fonts folder of an earlier build.", "拖入游戏本体（NSP）、3.0.3 更新（NSP）、需要的追加内容，以及固件或以前打包留下的系统字体文件夹。")
         case "dkb": return s("Drop the .nup package, or the Switch 2 dump folder with its updates/ folder.", "拖入 .nup 包，或带 updates/ 文件夹的 Switch 2 游戏文件夹。")
+        // the .nup alone: its one package holds the 1.4.3 program, the RomFS with the upgrade pack's files; no dump folder
+        // of this edition has been built (build_app.py main_ns2 wants updates/0 in one)
+        case "tk2": return s("Drop the .nup package of the Nintendo Switch 2 Edition (1.4.3).", "拖入 Nintendo Switch 2 Edition 的 .nup 包（1.4.3）。")
+        // the .nup alone: the 1.9.0 program, the upgrade pack and the Expansion Pass, all three packages
+        case "bw2": return s("Drop the .nup package of the Nintendo Switch 2 Edition (1.9.0 with the Expansion Pass).", "拖入 Nintendo Switch 2 Edition 的 .nup 包（1.9.0，带扩充票）。")
         case "xc3": return s("Drop the base game (NSP), with the 2.2.1 update (NSP) and any Expansion Pass add-ons for 2.2.1, and your firmware or the shared-fonts folder of an earlier build.", "拖入游戏本体（NSP），要 2.2.1 就加 2.2.1 更新（NSP）和需要的扩充票追加内容，以及固件或以前打包留下的系统字体文件夹。")
         case "kirby": return s("Drop the base game 1.0.0 (XCI or NSP; updates are not supported yet); an NSP also needs your firmware or the shared-fonts folder of an earlier build.", "拖入游戏本体 1.0.0（XCI 或 NSP；还不支持更新）；本体是 NSP 时还要固件或以前打包留下的系统字体文件夹。")
         case "mvdk": return s("Drop the base game (XCI or NSP) and the 1.0.1 update (NSP); an NSP base also needs your firmware or the shared-fonts folder of an earlier build.", "拖入游戏本体（XCI 或 NSP）和 1.0.1 更新（NSP）；本体是 NSP 时还要固件或以前打包留下的系统字体文件夹。")
         case "wonder": return s("Drop the base game (XCI or NSP), with the 1.2.1 update (NSP) for 1.2.1; an NSP base also needs your firmware or the shared-fonts folder of an earlier build.", "拖入游戏本体（XCI 或 NSP），要 1.2.1 就加 1.2.1 更新（NSP）；本体是 NSP 时还要固件或以前打包留下的系统字体文件夹。")
+        case "ssbu": return s("Drop the base game (XCI or NSP), the 13.0.2 or 13.0.5 update (NSP) and any add-ons you own; an NSP base also needs your firmware or the shared-fonts folder of an earlier build.", "拖入游戏本体（XCI 或 NSP）、13.0.2 或 13.0.5 更新（NSP）和你有的追加内容；本体是 NSP 时还要固件或以前打包留下的系统字体文件夹。")
+        case "ot0": return s("Drop the base game (XCI or NSP) and the 1.0.3, 1.0.4 or 1.0.5 update (NSP); no fonts are needed.", "拖入游戏本体（XCI 或 NSP）和 1.0.3、1.0.4 或 1.0.5 更新（NSP）；不需要字体。")
+        case "ori": return s("Drop the card image holding 1.0.1, or the base game NSP with the 1.0.1 update (NSP); an NSP base also needs your firmware or the shared-fonts folder of an earlier build.", "拖入带 1.0.1 的卡带镜像，或本体 NSP 加 1.0.1 更新（NSP）；本体是 NSP 时还要固件或以前打包留下的系统字体文件夹。")
+        case "pokesv": return s("Drop the base game 1.0.0 (XCI or NSP) and the 4.0.0 update (NSP); an NSP base also needs your firmware or the shared-fonts folder of an earlier build.", "拖入游戏本体 1.0.0（XCI 或 NSP）和 4.0.0 更新（NSP）；本体是 NSP 时还要固件或以前打包留下的系统字体文件夹。")
+        case "pla": return s("Drop the card image holding 1.1.1, or the base game (XCI or NSP) with the 1.1.1 update (NSP); no fonts are needed.", "拖入带 1.1.1 的卡带镜像，或游戏本体（XCI 或 NSP）加 1.1.1 更新（NSP）；不需要字体。")
+        case "unicorn": return s("Drop the Asian release's base game (XCI or NSP), its 1.05 update (NSP) and either of its two add-ons; no fonts are needed.", "拖入亚洲版游戏本体（XCI 或 NSP）、1.05 更新（NSP）和它的两个追加内容（可选）；不需要字体。")
+        case "by3": return s("Drop the base game (XCI or NSP) and the 1.2.0 update (NSP); no fonts are needed.", "拖入游戏本体（XCI 或 NSP）和 1.2.0 更新（NSP）；不需要字体。")
+        case "alc": return s("Drop the card image holding 1.0.1, or the base game NSP with the 1.0.1 update (NSP); an NSP base also needs your firmware or the shared-fonts folder of an earlier build.", "拖入带 1.0.1 的卡带镜像，或本体 NSP 加 1.0.1 更新（NSP）；本体是 NSP 时还要固件或以前打包留下的系统字体文件夹。")
+        case "lm3": return s("Drop the base game (XCI or NSP) and the 1.2.0 update (NSP); an NSP base also needs your firmware or the shared-fonts folder of an earlier build.", "拖入游戏本体（XCI 或 NSP）和 1.2.0 更新（NSP）；本体是 NSP 时还要固件或以前打包留下的系统字体文件夹。")
+        case "p5r": return s("Drop the base game 1.0.0 (XCI or NSP, not compressed) and the 1.0.2 update (NSP); no fonts are needed.", "拖入游戏本体 1.0.0（XCI 或 NSP，不能是压缩包）和 1.0.2 更新（NSP）；不需要字体。")
+        case "mk8dx": return s("Drop the base game (NSP or XCI, not compressed), the 4.0.1 update (NSP), the Booster Course Pass if you have it, and your unpacked firmware folder (the game needs its Mii parts).", "拖入游戏本体（NSP 或 XCI，不能是压缩包）、4.0.1 更新（NSP）、你有的话加上新增赛道通行证，以及解开的固件文件夹（游戏要用里面的 Mii 零件）。")
+        case "ark": return s("Drop the 2.0.15 card image (XCI, with DLCs) or base game + 2.0.15 update (NSP) and any DLC NSPs; no fonts are needed.", "拖入 2.0.15 卡带镜像（XCI，可含 DLC），或本体加 2.0.15 更新（NSP）及任意 DLC（NSP）；不需要字体。")
+        case "splr": return s("Drop the .nup package (1.1.0), or the Switch 2 dump folder with its updates/ folder.", "拖入 .nup 包（1.1.0），或带 updates/ 文件夹的 Switch 2 游戏文件夹。")
+        case "jamboree": return s("Drop the base game (XCI or NSP) and the 2.3.0 update (NSP).", "拖入游戏本体（XCI 或 NSP）和 2.3.0 更新（NSP）。")
         default: return s("Drop the Switch 2 dump folder with its updates/ folder.", "拖入带 updates/ 文件夹的 Switch 2 游戏文件夹。")
         }
     }
@@ -157,6 +177,8 @@ enum T {
     }
     static let updatedOK = s("Updated. The game was opened.", "更新完成，已打开游戏。")
     static let shadersDone = s("Shaders and pipelines updated.", "着色器和管线更新完成。")
+    static let modInstalled = s("Installed, and the game was opened: pick a character on its 模型选择 settings page.",
+                                "装好了，已打开游戏：到游戏设置的“模型选择”页换角色。")
     static let quickStart = s("Quick start", "快速启动")   // the card's button and the Build page's switch: one function
     static let quickStartHelp = s("Packs in minutes with the title menu's shaders and every compute, tile-read and mesh pipeline. The rest are translated when the game first uses them, so the first trip into the world is slow; Fill in shaders on the game's card makes it a full app later. A quick app always starts with every diagnostic on (game log, long frames, per-frame record, pipelines), in a run folder under Logs/MacNativeGames/diagnostics.",
                                   "几分钟就打好：带标题菜单的着色器和全部计算、读帧缓冲、网格管线。其余着色器在游戏第一次用到时现场翻译，所以第一次进世界会很慢；之后在游戏卡片上点“补全着色器”变成完整版。快速版启动时总是带全部诊断（游戏日志、长帧、逐帧记录、管线），记录在 Logs/MacNativeGames/diagnostics 下每局一个目录。")
@@ -171,16 +193,23 @@ enum T {
     static let usageStats = s("Count me as an active player (anonymous)", "匿名统计活跃度")
     static let usageStatsHelp = s("Once a day the Launcher and each game send a random install id of this Mac, the program's name, the platform and its version, so the site can count daily, weekly and monthly players. Nothing else: no name, no account, no game file. The site keeps the id only as a salted hash and no IP address. Turning it off here stops it for the Launcher and every game of this Mac.",
                                   "Launcher 和每个游戏每天最多上报一次：这台 Mac 的随机安装号、程序名、平台和版本，用来统计日活、周活、月活和流失率。不发别的：没有名字、账号或游戏文件；网站只存安装号的加盐哈希，不存 IP。在这里关掉，Launcher 和这台 Mac 上的所有游戏都不再上报。")
+    static let buildErrors = s("Send build errors to the developers", "打包出错时把错误记录发给开发者")
+    static let buildErrorsHelp = s("When a build fails, the Launcher sends its error lines and the build's whole log (every step's), the game, the Launcher's version, macOS, the chip, the memory and the free disk space, so we can find and fix what stops builds. The report waits in ~/Library/Logs/MacNativeGames/build-errors until it can go. Before it leaves this Mac, your user name, the names of your disks and anything as long as a key are taken out; no game file and no key is sent. A cancelled build sends nothing.",
+                                   "打包失败时，Launcher 会发送错误信息和这次打包的完整日志（每个步骤的），以及游戏、Launcher 版本、macOS、芯片、内存和剩余空间，用来找出并修好打包出错的原因。报告先存在 ~/Library/Logs/MacNativeGames/build-errors，能发时再发。发出之前会去掉你的用户名、磁盘名和所有像密钥那么长的字串；不发任何游戏文件和密钥。自己停止的打包不发送。")
+    static let crashReports = s("Send game crashes to the developers", "游戏崩溃时把崩溃记录发给开发者")
+    static let crashReportsHelp = s("When a game crashes, it writes the crash and everything it printed since it started (the last 8 MB at most; until then it stays in memory, nothing is written to the disk) to ~/Library/Logs/MacNativeGames/crashes, with a little of the memory the crashing code was working on (at most 128 KB; anything in it that reads as text is hidden). The Launcher sends new ones, with macOS's own crash report, when it starts and every ten minutes, so we can find and fix what makes games crash. Your user name, the names of your disks and anything as long as a key are taken out first; no save, no game file and no key is sent.",
+                                    "游戏崩溃时，会把崩溃报告和开局以来打印的全部内容（最多最后 8 MB；平时只在内存里，不写盘）写进 ~/Library/Logs/MacNativeGames/crashes，还有出错的代码当时在用的一小段内存（最多 128 KB，里面像文字的内容都会遮掉）。Launcher 启动时和之后每 10 分钟把新的崩溃记录发出去，连同 macOS 自己的崩溃报告，用来找出并修好游戏崩溃的原因。发出前去掉你的用户名、磁盘名和所有像密钥那么长的字串；不发存档、游戏文件和密钥。")
+    static let buildErrorSent = s("This error log was sent to the developers to improve the build (can be turned off in MNG Launcher › Settings…).", "这次的错误记录已自动发给开发者，用来改进打包（可以在 MNG Launcher › 设置… 里关掉）。")
     static let memorySaver = s("Memory saver mode", "开启省内存模式")
-    static let memorySaverHelp = s("Off (the default): every pipeline stays in memory after the warm-up, so nothing is fetched while you play. On: only the title menu's pipelines and every compute, mesh and tile-read pipeline stay; the rest come from the pipeline archive the first time they are drawn (a short hitch each time), and the memory saved shrinks the further you play. Counts from the game's next start; you can change it while the game runs.",
-                                   "关（默认）：预热后全部管线常驻内存，游玩中不用临时从存档取。开：只常驻标题菜单的管线和全部计算、网格、贴图读取管线，其余第一次画到时从管线存档取（每次会小卡一下），玩得越远省下的内存越少。下次启动游戏时生效，游戏开着也能改。")
+    static let memorySaverHelp = s("On (the default): only the title menu's pipelines and every compute, mesh and tile-read pipeline stay in memory after the warm-up; the rest come from the pipeline archive the first time they are drawn (a short hitch each time), and the memory saved shrinks the further you play. Off: every pipeline stays in memory, so nothing is fetched while you play. Counts from the game's next start; you can change it while the game runs.",
+                                   "开（默认）：预热后只常驻标题菜单的管线和全部计算、网格、贴图读取管线，其余第一次画到时从管线存档取（每次会小卡一下），玩得越远省下的内存越少。关：全部管线常驻内存，游玩中不用临时从存档取。下次启动游戏时生效，游戏开着也能改。")
     static let memorySaverNext = s("Counts from the game's next start.", "下次启动游戏时生效。")
     // the card's diagnostics switch (user 2026-11-16: "诊断模式 也改成 CheckBox， 正常启动 可以带上 诊断模式")
     static let diagnostics = s("Diagnostic mode", "诊断模式")
     static let diagnosticsHelp = s("On: the normal start also writes every diagnostic a quick app always has (game log, long frames, per-frame record, pipelines), in a run folder under Logs/MacNativeGames/diagnostics (the newest 5 kept). They cost a little speed; leave it off for normal play. Counts from the game's next start.",
                                    "开：正常启动也带上快速版总带的全部诊断（游戏日志、长帧、逐帧记录、管线），记录在 Logs/MacNativeGames/diagnostics 下每局一个目录（留最近 5 个）。会稍微拖慢游戏，平时玩请关着。下次启动游戏时生效。")
     static func memorySaverUnknown(_ word: String) -> String {
-        s("memory-saver.txt says \"\(word)\", which the game reads as off", "memory-saver.txt 里写的是“\(word)”，游戏按关处理")
+        s("memory-saver.txt says \"\(word)\", which the game reads as the default, on", "memory-saver.txt 里写的是“\(word)”，游戏按默认（开）处理")
     }
     static let doneElsewhere = s("Done (started elsewhere; the game is not started from here).", "完成（这个任务是在别处开始的，这里不替它开游戏）。")
     static let workAuto = s("Automatic: MacNativeGames-work beside the apps folder (or the folder an app records)",
@@ -192,6 +221,7 @@ enum T {
         case "fast": return s("Fast update (new startup shaders)", "快速更新（重做启动着色器）")
         case "full": return s("Needs a full build with its game files", "要用游戏文件完整打包")
         case "shaders": return s("Updating the shaders and pipelines", "正在更新着色器和管线")
+        case "mod-install": return s("Installing the mod", "正在安装模组")
         default: return s("Cannot be updated now", "现在不能更新")
         }
     }
@@ -305,6 +335,7 @@ enum T {
             ("sign-app", "Signing the app", "签名 App"),
             ("register-app", "Registering the app", "登记 App"),
             ("import-original", "Importing the game files", "导入游戏文件"),
+            ("import-adopted", "Importing the game files", "导入游戏文件"),
             ("import_dump", "Importing the game files", "导入游戏文件"),
             ("extract_romfs", "Extracting the game data", "解出游戏数据"),
             ("update-romfs", "Merging the update's data", "合并更新的数据"),

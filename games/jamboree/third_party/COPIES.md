@@ -1,32 +1,57 @@
-# Source copies and update policy
+# Sources and licenses
 
-The game is isolated as required by the root CONTRIBUTING.md. It does not build from, import, execute, or copy tooling from another game's directory.
+This port targets [MacNativeGames cdac1991](https://github.com/ly05010419/MacNativeGames/tree/cdac199186760a0a9f05526abbe1685fdb710b36).
+All repository paths below refer to that revision. It follows the shared implementation
+used by `games/hwdex`. `GAME_AOCX` selects the common implementation and
+`GAME_JAMBOREE` selects this title's additions. The latter is defined by this
+game's Makefile and for its standalone app launcher.
 
-## Imported source
+## Files used in place
 
-Base: [seedds/nxnative](https://github.com/seedds/nxnative/tree/7861e7c1a9913e020600b1cc7f65132427e9cc50), commit **7861e7c1a9913e020600b1cc7f65132427e9cc50**, MIT. Imported on 2026-10-25. The original license is [nxnative/LICENSE](nxnative/LICENSE). Original authors retain their copyrights; this contribution does not claim authorship of the imported host or translator.
+- The relative symlinks at `runtime/`, `app/` and `third_party/` point to the same
+  paths under `shared/`, with the five exceptions below. These select the existing
+  host, graphics, input, settings, media, rewriter and launcher code. Building
+  does not download code or run another game's build scripts.
+- `nvn_dirty.c` and `nvn_dirty.h` point to `games/totk/third_party/d2r_gfx/gfx/nvn/`.
+  `totk_shader_rt.h` points to the counterpart under `games/aocx/`.
+- `prebuilt/macos-arm64/totk_xlate` and its `.sha256` point to the translator and
+  digest under `games/totk/prebuilt/macos-arm64/`. The build verifies SHA-256
+  `8cde545499fbee1bdc295b1a8764b34810559d8fdb44de444f90423c5ab08c1f`.
+  There is no second translator binary or source tree.
+- The build imports the project's `tools/port_app` for work paths, app staging,
+  game and shader data bundles, signatures and launcher checks.
 
-| Destination in this game | Original folder at that commit | Adaptation |
-|---|---|---|
-| `runtime/host` | `dm/host` | NRO capacity, movie continuation/frame release, Mac controller configuration, explicit arm64/macOS 26 build flags |
-| `runtime/gfx` | `dm/gfx` excluding prebuilt binaries and the duplicate C# translator sources | Discard vertex side effects, reflection flags, write tracking, `.bea` reader, compiler adapter, GPU regressions |
-| `runtime/tools` | `dm/tools`, excluding upstream's multi-game tests and Ghidra tool | External-profile patch discovery and the asserted SDK build patch; synthetic discard test added |
-| `runtime/ios/tools` | `dm/ios/tools` | Carried as build-time imports and chain-version inputs; no iOS app target is offered |
-| `runtime/games/{game.py,profile_guess.py}` | `dm/games` | Profile helpers, no other game's profile copied |
-| `runtime/third_party` | `dm/third_party`, excluding FLIP and the duplicate Ryujinx shader sources | Original licenses retained; dependency README adjusted for the subset |
-| `prebuilt/macos-arm64/dmsh_xlate` | `dm/gfx/tools/dmsh_xlate_bin` | Binary-only tooling, 12 retained files byte-identical; `.pdb` and Humanizer satellite resources removed; exact hashes in `SHA256SUMS` |
-| `third_party/nxnative/build_ipa_from_nsp.py` | `scripts/build_ipa_from_nsp.py` | Strict title/version/hash gates, runtime-MSL output support, caller PATH precedence, explicit local-only NuGet restore |
+## Adapted code and data formats
 
-[nxnative/import-manifest.json](nxnative/import-manifest.json) records the copied source paths, destination paths and SHA-256 values **at import time**, before this directory's adaptations. [nxnative/local-changes.patch](nxnative/local-changes.patch) records the tested bring-up changes relative to that pinned nxnative commit. It is a provenance record, not a build step: all final source is already present in `runtime/`. Later target-specific packaging and UI adaptations are described here and in the target README and reviewed as ordinary source in this PR.
+| Local path | Origin and changes |
+| --- | --- |
+| `Makefile`, `runtime/game_info.plist` | Based on `games/hwdex` and `games/aocx`. Mac-only, prepared dependencies, local SPIRV-Cross, Jamboree flags, generated headers and bundle ID. |
+| `scripts/prepare_runtime.py` | Startup layout, ELF dynamic tables, constructor flag and font rows from the corresponding hwdex / aocx scripts. Uses the local three-module layout, pinned index and additional NRO digests. |
+| `scripts/rewrite_nros.py` | The uncompressed NSO header approach in `games/ssbu/scripts/rewrite_nros.py`, with the local NRR membership check in `inputs.py` and the shared native rewriter. |
+| `runtime/jamboree_relro.inc` | Per-page permission bookkeeping adapted from `games/totk/runtime/ro_host.c` for registered NROs. The linked host still owns loading, binding and unloading. |
+| `runtime/jamboree_pad.h` | Additional controller queries. The IR camera reports unconnected, following the status names in [libnx irs.h](https://github.com/switchbrew/libnx/blob/master/nx/include/switch/services/irs.h). |
+| `scripts/shader_inventory.py` | The SCNE / ASST reader checks the inline record table and zstd lengths in the player's verified image. BNSH offsets follow `games/totk/scripts/prepare_shader_seed.py`. Shader key ranges follow the shared NVN host. |
+| `scripts/prepare_shaders.py`, `assets/shader_list.tsv` | V, R and C rows follow `games/totk/scripts/shader_list.py` and `nvn_pso_skey.h`. The maintainer used the project's list tooling offline to merge local observations, resolve aliases and drop shader-only warm rows. Every pipeline must name listed variants and its pointer fields must be zero. The build uses only the local list and original inputs. |
+| `scripts/vertex_compaction.py`, `tests/compaction.m` | Local analysis of three vertex allocation passes. The build uses the external SPIRV-Cross interface of the shared translator. Opcode numbers follow the pinned SPIRV-Cross `spirv.hpp`. The project's `VertexCounterLowering.cs` is a reference for one-lane ballots. These passes also use shuffle and the atomic result to select a unique output slot. The optional probe supplies synthetic records. |
+| `third_party/d2r_gfx/gfx/nvn/names.txt` | NVN API names from the corresponding hwdex file. |
+| `third_party/d2r_gfx/gfx/nvn/jamboree_*` | Local Metal vertex-only conversion, buffer slot layout, binding checks and downsample kernel. Tests use synthetic inputs. |
+| `shared/runtime/audio_effects.c` | NoDelay and Hall have matching late delay and decay tables in the MIT [ReverbState](https://github.com/alula/Ryujinx/blob/4930dced25c0d9ec33096b0f2601d262daa477bf/src/Ryujinx.Audio/Renderer/Dsp/State/ReverbState.cs) and [mode enum](https://github.com/alula/Ryujinx/blob/4930dced25c0d9ec33096b0f2601d262daa477bf/src/Ryujinx.Audio/Renderer/Common/ReverbLateMode.cs). Normalize mode 4 on the host's parameter copy before table lookup. |
 
-The game profile and `patches.py`, original-input hash manifest, Cocoa bundle launcher, portable wrapper, local tests, the independent Mac settings panel/HUD and output-cap helper, and documentation were added for this contribution. Shader map/facts/pairs are identifiers and binding metadata only. The map has four columns (generated package, index, stage, key); its original-resource path column is removed both from the public table and its generator. Package grouping uses a generic root rule, and the extraction marker is the atomic output directory rather than an original asset path. Generated table headers retain their historical “provisional profile” label; that label is not a claim of complete game validation. `c1_full.tsv` and `cb_extent.tsv` are generated privately from each shader build and are not checked in.
+The game-specific checks and graphics fixes were developed from local observations.
+No addresses or patches were taken from other mods. The version file contains
+digests and counts. No executable images, resource paths, shader code, translated
+libraries or pipeline archives from the game are distributed.
 
-## Transitive dependencies
+## Dependencies and notices
 
-See [../THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). The binary-only Ryujinx dependency contains `Ryujinx.Graphics.Shader`, `Ryujinx.Common` and `Spv.Generator`; it does not contain a CPU backend or Horizon service implementation. LibHac is a build-time content-format reader used only by `nx_extract`, never a runtime service layer. The compiled shader tooling is not a game shader library. The matching translator source is referenced at the pinned upstream commit, not duplicated here. libvpx is retained as source because the host compiles it for movie playback; it is not duplicated by the translator binary. LibHac is an explicit local package prerequisite with a pinned SHA-256, never downloaded by the build or redistributed in this target.
-
-## Updating
-
-Update copies explicitly inside this game. Record the new source commit and hashes, preserve licenses, regenerate the chain header if a chain source changes, rebuild the full shader set from private original inputs, and rebuild the host. Re-run synthetic tests, Metal regressions and the documented in-game scenes. Do not reuse an old translated library after changing the chain or its game-input digest.
-
-A fixed-address game or SDK patch must name the original NSO build ID and assert its original instruction. Unsupported game builds must stop rather than inherit this profile's addresses. Never commit original/extracted game data, rewritten modules, translated shader code/libraries, keys, saves or game screenshots.
+- The MIT runtime and graphics notices, deko3d notice, Ryujinx.Audio MIT notice,
+  AMD FidelityFX MIT notice and SMAA license are retained under `third_party/` from
+  `games/hwdex/third_party/`, including `licenses/nxnative.txt` for shared code
+  ancestry. SMAA's license uses LF. The bcdec notice is linked with its source.
+  See the repository's [third-party notices](../../../THIRD_PARTY_NOTICES.md).
+- [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross/tree/aa217aeb6c9f0ace7a0ab233b28807edf45eb165)
+  uses the aocx / hwdex pin and its upstream license. The player provides the
+  local Git objects. The prepared Opus, libvpx and open font inputs use
+  `tools/deps`. The font license travels with the private app.
+- Python 3.14 supplies zstd. Python wheels are pinned in `requirements.txt`.
+  The builder reads extracted local inputs directly. It needs no keys, NuGet restore or emulator runtime.

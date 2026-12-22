@@ -44,9 +44,10 @@ class PhoneScene(unittest.TestCase):
         docked = self.check_pair('patch_render_phone', 1920)
         handheld = self.check_pair('patch_phone_render', 1280)
         # The other slots of the page: real-time frame step +0, pad tick +8, ultrawide +0x20 (both modes run on the phone),
-        # and the Mac's output size pair at +24 (g_out_page[1], not written as a (page + N) literal).
+        # the Mac's output size pair at +24 (g_out_page[1], not written as a (page + N) literal), and the Mac 1.9.0 Havok
+        # deactivation tick table at +0x80.
         self.assertIn('g_out_page = (_Atomic uint64_t *)(void *)(page + 16);', self.text)
-        taken = {0, 8, 0x20, 24}
+        taken = {0, 8, 0x20, 24, 0x80}
         for slot in (docked, handheld):
             self.assertNotIn(slot, taken)
         self.assertNotEqual(docked, handheld)
@@ -82,14 +83,15 @@ class ComposeUpscale(unittest.TestCase):
         draw = re.search(r'static int mfxup_draw\(NvProg \*pr\) \{.*?\n}', text, re.S).group(0)
         guard = re.search(r'\n    if \((.*?)\) return 0;[^\n]*\n    int tid = \(int\)\(S\.tex\[1\]\[0\]', draw).group(1)
         self.assertTrue(guard.startswith('!MFXUP_COMPOSE(fs)'), guard)
-        # iOS (and TotK everywhere) take the compose; Breath of the Wild on the Mac keeps none, as before (review 2026-11-17)
-        macro = re.search(r'#if defined\(GAME_BOTW\) && !TARGET_OS_IPHONE\n#define MFXUP_COMPOSE\(fs\) (.*)\n#else\n#define MFXUP_COMPOSE\(fs\) (.*)\n#endif', text)
+        # BotW on iOS and TotK everywhere take the compose. BotW on Mac and Splatoon Raiders do not.
+        macro = re.search(r'#if \(defined\(GAME_BOTW\) && !TARGET_OS_IPHONE\) \|\| defined\(GAME_SPLR\)\n'
+                          r'#define MFXUP_COMPOSE\(fs\) (.*)\n#else\n#define MFXUP_COMPOSE\(fs\) (.*)\n#endif', text)
         self.assertIsNotNone(macro)
         self.assertEqual(macro.groups(), ('0', 'TAA_COMPOSE(fs)'))
         header = (nvn / 'nvn_obj.h').read_text()
         composes = re.findall(r'^#define TAA_COMPOSE\(fs\) (.*)$', header, re.M)
-        self.assertEqual(len(composes), 3, 'BotW 1.9.0, BotW 1.6.0, TotK')
-        self.assertEqual(composes[2], '!strncmp(fs->key, "0ac9a54938974396", 16)', 'Tears of the Kingdom keeps its compose key')
+        self.assertEqual(len(composes), 4, 'BotW 1.9.0, BotW 1.6.0, Splatoon Raiders, TotK')
+        self.assertEqual(composes[-1], '!strncmp(fs->key, "0ac9a54938974396", 16)', 'Tears of the Kingdom keeps its compose key')
 
 
 def body_fn(text, name):

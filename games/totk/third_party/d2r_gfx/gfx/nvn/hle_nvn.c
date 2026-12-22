@@ -172,6 +172,10 @@ NVN(nvnDeviceInitialize, NVNboolean, NVNdevice *d, const NVNdeviceBuilder *b) {
     dev_t_ *o = (dev_t_ *)d; memset(o, 0, sizeof *o);
     o->magic = MAGIC('D', 'E', 'V', 0); o->flags = ((const dev_builder_t *)b)->flags;
     OLOG("DeviceInitialize %p flags=%#x", (void *)d, o->flags);
+#ifdef GAME_NS2
+    LOG("[nvn] device flags %#x: its textures use the %s order inside a GOB (nvn_tex.h NVN2_DEVICE_FLAG_X1_GOB)", o->flags,
+        nvn_gob_switch2_of_device(o->flags) ? "Switch 2's" : "Tegra X1's");
+#endif
     return 1;
 }
 NVN(nvnDeviceFinalize, void, NVNdevice *d) { ((dev_t_ *)d)->magic = 0; }
@@ -187,6 +191,9 @@ static const int g_devinfo[] = {
     [0x00] = 53, [0x01] = 311,  // Breath of the Wild 1.6.0 main+0xe55304 requires major 53, minor >= 311 (botw.md).
 #elif defined(GAME_OOT)
     [0x00] = 231, [0x01] = 40,   // Ocarina of Time (SDK 22): NVN2 231.40; unsupported calls still stop explicitly.
+#elif defined(GAME_SPLR)
+    [0x00] = 231, [0x01] = 39,   // Splatoon Raiders (SDK 21.4.4): NVN2 231.39. The game requires minor >= 39 (nxnative
+                                 // dm/games/0400380020056000/README.md); 231.39 is the value its own sdk reports.
 #elif defined(GAME_NS2)
     // NVN2 (Switch 2): Donkey Kong Bananza requires major 231, minor >= 30 and creates no graphics system otherwise (a null
     // read in its frame loop); found by seedds/nxnative (8dd0c98a, MIT). The minor moves with the SDK; nxnative reads it
@@ -273,6 +280,7 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     memset(o, 0, sizeof *o);
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size;
     if ((o->flags & (NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_VIRTUAL)) && !totk_vpool_init(o)) { o->magic = 0; return 0; }
+    if (o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) totk_vpool_track(o);   // a whole first mapping may give it the physical pool's storage
     int gpu_visible = !(o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS);
     /* #1367 (TOTK 1.2.1): the game now and then initialises a memory pool of zero bytes (the crashing one was
        GPU-visible). mtl_pool_add then asked Metal for a zero-copy buffer of length 0, which always comes back nil,
@@ -357,6 +365,7 @@ static void pool_mark_addressed(const pool_t *p) {
    pool still puts it in (nvnBufferInitialize, nvnBufferGetAddress); a lookup by address still makes it resident. */
 NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
     const pool_t *o=(const void *)p;
+    totk_vpool_note_taken(o);   // the address of a virtual pool's own storage: it cannot move to the physical pool's any more
 #if defined(GAME_OOT)   // Ocarina of Time only for now: the other games keep every addressed pool in the table until each is checked
     if((o->flags&(NVN_MEMORY_POOL_FLAGS_SHADER_CODE|NVN_MEMORY_POOL_FLAGS_VIRTUAL))==NVN_MEMORY_POOL_FLAGS_SHADER_CODE)mtl_pool_code_address(o->mem,o->size);
     else
@@ -379,16 +388,16 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *b,const NVNbufferBuilder *builde
     backed by the pool (botw.md). Refusing it left the game's NVNbuffer uninitialized; the first GetAddress read garbage. */
  if(v->pool&&v->pool->magic==MAGIC('P','O','O','L')&&v->off>=0&&(uint64_t)v->off<=v->pool->size&&v->size>v->pool->size-(uint64_t)v->off){
   static int n;if(n++<8){LOG("[nvn] buffer of %llu bytes at offset %lld of a %llu-byte pool %p (mem %p, flags %#x): made as asked (the driver does not check)",(unsigned long long)v->size,(long long)v->off,(unsigned long long)v->pool->size,(void *)v->pool,(void *)v->pool->mem,v->pool->flags);guest_chain("oversized buffer");}
-  *(totk_buffer *)b=(totk_buffer){MAGIC('B','U','F',0),v->pool,v->off,v->size};return 1;}
+  totk_vpool_note_taken(v->pool);*(totk_buffer *)b=(totk_buffer){MAGIC('B','U','F',0),v->pool,v->off,v->size};return 1;}
 #endif
- if(!v->pool||v->pool->magic!=MAGIC('P','O','O','L')||v->off<0||(uint64_t)v->off>v->pool->size||v->size>v->pool->size-(uint64_t)v->off)return 0;pool_mark_addressed(v->pool);*(totk_buffer *)b=(totk_buffer){MAGIC('B','U','F',0),v->pool,v->off,v->size};return 1;}
+ if(!v->pool||v->pool->magic!=MAGIC('P','O','O','L')||v->off<0||(uint64_t)v->off>v->pool->size||v->size>v->pool->size-(uint64_t)v->off)return 0;pool_mark_addressed(v->pool);totk_vpool_note_taken(v->pool);*(totk_buffer *)b=(totk_buffer){MAGIC('B','U','F',0),v->pool,v->off,v->size};return 1;}
 NVN(nvnBufferFinalize, void, NVNbuffer *b){memset(b,0,sizeof(totk_buffer));}
 NVN(nvnBufferMap, void *, const NVNbuffer *b){const totk_buffer *v=(const void *)b;
 #ifdef GAME_BOTW
  if(!(v->pool&&v->pool->mem)){static int n;if(n++<12)LOG("【红】nvnBufferMap(%p) -> NULL: magic %#x pool %p offset %lld size %llu",(void *)b,v->magic,(void *)v->pool,(long long)v->off,(unsigned long long)v->size);}
 #endif
  return v->pool&&v->pool->mem?v->pool->mem+v->off:NULL;}
-NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *b){pool_mark_addressed(((const totk_buffer *)b)->pool);return (uintptr_t)h_nvnBufferMap(b);}
+NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *b){pool_mark_addressed(((const totk_buffer *)b)->pool);totk_vpool_note_taken(((const totk_buffer *)b)->pool);return (uintptr_t)h_nvnBufferMap(b);}
 NVN(nvnBufferGetMemoryPool, NVNmemoryPool *, const NVNbuffer *b){return (void *)((const totk_buffer *)b)->pool;}
 NVN(nvnBufferGetMemoryOffset, ptrdiff_t, const NVNbuffer *b){return ((const totk_buffer *)b)->off;}
 NVN(nvnBufferGetSize, size_t, const NVNbuffer *b){return ((const totk_buffer *)b)->size;}
@@ -432,6 +441,7 @@ static void cb_pool_set(const void *c, int tex, int base) {
     pthread_mutex_unlock(&g_dpool_mu);
 }
 NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
+    totk_vpool_note_taken((const pool_t *)p);
     *(dpool_t *)tp = (dpool_t){(const pool_t *)p, off, n}; OLOG("TexturePool n=%d", n);
     dpool_add(g_tpb, &g_ntpb, &g_tnext, tp, n, "texture");
     if (getenv("TOTK_BIND_TRACE")) LOG("[pool] TexturePoolInitialize %p memory pool %p +%#llx descriptors %d", (void *)tp, (void *)p, (unsigned long long)off, n);   // diagnostic
@@ -457,6 +467,10 @@ NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const
                 vv ? "yes" : "no", vv && vv->set_format ? vv->format : 0, vv && vv->set_levels ? vv->base_level : -1, vv && vv->set_levels ? vv->nlevels : 0); } }
     id += dpool_base(g_tpb, g_ntpb, tp);   // this pool's part of the host table
     totk_life_reg(id, (const tex_t *)t);
+    if (v && totk_life_match((const tex_t *)t)) { const view_t *vv = (const view_t *)v;   // DM_NVN_LIFELOG: what the view changes of the texture's own description
+        totk_life_log("reg id=%d view format=%s%#x levels=%s%u+%u layers=%s%u+%u target=%s%d swizzle=%s%u%u%u%u stencil=%d", id, vv->set_format ? "" : "(none)", vv->set_format ? vv->format : 0,
+                      vv->set_levels ? "" : "(none)", vv->base_level, vv->nlevels, vv->set_layers ? "" : "(none)", vv->min_layer, vv->nlayers, vv->set_target ? "" : "(none)", vv->target,
+                      vv->set_swizzle ? "" : "(none)", vv->swz[0], vv->swz[1], vv->swz[2], vv->swz[3], vv->stencil); }
     mtl_reg_tex(id, (const tex_t *)t, (const view_t *)v); }
 /* An image descriptor: NVN keeps texture and image descriptors in one texture pool under one id space (nvnDeviceGetImageHandle
    is the id here), so the image is registered in the same table a texture is, and BindImage(s) finds it by that id.
@@ -470,6 +484,7 @@ NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const N
     mtl_reg_tex(id, (const tex_t *)t, (const view_t *)v); }
 
 NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
+    totk_vpool_note_taken((const pool_t *)p);
     *(dpool_t *)sp = (dpool_t){(const pool_t *)p, off, n}; OLOG("SamplerPool n=%d", n);
     dpool_add(g_spb, &g_nspb, &g_snext, sp, n, "sampler");
     if (getenv("TOTK_BIND_TRACE")) LOG("[pool] SamplerPoolInitialize %p memory pool %p +%#llx descriptors %d", (void *)sp, (void *)p, (unsigned long long)off, n);   // diagnostic
@@ -551,6 +566,18 @@ NVN(nvnTextureBuilderGetStorageAlignment, size_t, const NVNtextureBuilder *b) {
 #define TX(t) ((tex_t *)(t))
 #define CTX(t) ((const tex_t *)(t))
 static void live_put(const tex_t *o);
+/* The order inside a GOB of a texture's 16-byte pieces (nvn_tex.h): its device's. Tears of the Kingdom NS2 asks for the
+   Tegra X1's (flag 0x10000; its textures are the Switch 1 game's files); a texture without a device takes NVN2's own.
+   A Switch game's textures always have the Tegra X1's. Every reader and writer of the storage follows o->d.gob_switch2. */
+static unsigned tex_gob_switch2(const tex_builder_t *s) {
+#ifdef GAME_NS2
+    const dev_t_ *dev = (const dev_t_ *)s->dev;
+    return dev && dev->magic == MAGIC('D', 'E', 'V', 0) ? nvn_gob_switch2_of_device(dev->flags) : 1;
+#else
+    (void)s;
+    return 0;
+#endif
+}
 NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b) {
     const tex_builder_t *s = (const tex_builder_t *)b; tex_t *o = TX(t);
     if (o->magic == MAGIC('T', 'E', 'X', 0) && o->serial) {   // re-initialised without Finalize: release the previous serial's host texture, else it leaks
@@ -560,9 +587,11 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     }
     memset(o, 0, sizeof *o);
     o->magic = MAGIC('T', 'E', 'X', 0); o->d = s->d; o->pool = s->pool; o->off = s->off;
+    o->d.gob_switch2 = tex_gob_switch2(s);   /* its device's order inside a GOB */
     o->has_layout = s->has_layout; memcpy(o->layout, s->layout, 8);
     nvn_tex_layout(&o->d, &o->L);
     o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
+    totk_vpool_note_taken(s->pool);   // the texture keeps this address
     { extern void mtl_wb_storage_reused(const uint8_t *mem, uint64_t n); if (o->mem && !s->pkg_data) mtl_wb_storage_reused(o->mem, o->L.size); }
     if (s->pkg_data) {
         if (!o->mem) die("packaged texture data without CPU-visible storage");
@@ -572,8 +601,9 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     o->serial = nvn_new_serial();
     live_put(o);
     totk_texture_lifetime("initialize", t, o);
-    if (totk_life_match(o)) totk_life_log("init tex=%p ser=%llu mem=%p %ux%ux%u lv%u fmt=%#x flags=%#x pool=%p pool_flags=%#x bytes=%llu", (void *)t, (unsigned long long)o->serial, (void *)o->mem,
-        o->d.width, o->d.height, o->d.depth, o->d.levels, o->d.format, o->d.flags, (void *)o->pool, o->pool ? o->pool->flags : 0, (unsigned long long)o->L.size);
+    if (totk_life_match(o)) totk_life_log("init tex=%p ser=%llu mem=%p %ux%ux%u lv%u fmt=%#x flags=%#x pool=%p pool_flags=%#x bytes=%llu swz=%u%u%u%u", (void *)t, (unsigned long long)o->serial, (void *)o->mem,
+        o->d.width, o->d.height, o->d.depth, o->d.levels, o->d.format, o->d.flags, (void *)o->pool, o->pool ? o->pool->flags : 0, (unsigned long long)o->L.size,
+        o->d.swizzle_r, o->d.swizzle_g, o->d.swizzle_b, o->d.swizzle_a);
     OLOG("Texture %p %ux%ux%u lv%u fmt=%#x tgt=%d flags=%#x size=%#llx", (void *)t, o->d.width, o->d.height, o->d.depth,
          o->d.levels, o->d.format, o->d.target, o->d.flags, o->L.size);
     return 1;
@@ -590,6 +620,7 @@ static void live_put(const tex_t *o) {
 }
 static void live_del(const tex_t *o);
 void live_del_x(const tex_t *o) { live_del(o); }
+void live_put_x(const tex_t *o) { live_put(o); }   // probe-gpu-reg-follow: the texture the game has just initialised at this storage
 static void live_del(const tex_t *o) {
     if (!o->mem) return; uint64_t k = (uint64_t)(uintptr_t)o->mem;
     pthread_mutex_lock(&g_live_mu); tex_t *cur = nvn_hm_get(&g_live_mem, &k); if (cur && cur->serial == o->serial) { nvn_hm_del(&g_live_mem, &k); free(cur); } pthread_mutex_unlock(&g_live_mu);
@@ -777,14 +808,26 @@ NVN_NOPROTO(nvnCommandBufferSetComputeOverlapMode, void, NVNcommandBuffer *c, in
     if (k < 48) LOG("[nvn] nvnCommandBufferSetComputeOverlapMode %d (call %d, cmdbuf %p): the host runs compute in submission order", mode, k, (void *)c); }
 #endif
 
+#ifdef GAME_SPLR
+// NVNshaderDataExt = {data, control, extension}, 0x18 bytes. NVN 55 (Splatoon Raiders, SDK 21.4.4) uses the third field:
+// the host identifies a stage by its control section and has no use for it, so it is ignored as seedds/nxnative does
+// (dm/gfx/nvn/hle_nvn.c, MIT). Before 2026-12-05 a non-zero extension stopped the program.
+typedef struct { NVNbufferAddress data; const void *control; uint64_t extension; } totk_shader_data_ext;
+#else
 // TOTK: NVNshaderDataExt = {data, control, reserved}, 0x18 bytes (runtime dump of main's call; reserved observed 0).
 typedef struct { NVNbufferAddress data; const void *control; uint64_t reserved; } totk_shader_data_ext;
+#endif
 _Static_assert(sizeof(totk_shader_data_ext) == 0x18, "NVNshaderDataExt stride");
 NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const totk_shader_data_ext *sd) {
     if (n < 0 || n > 6) { LOG("【红】ProgramSetShadersExt 阶段数 %d", n); return 0; }
     NVNshaderData plain[6];
     for (int i = 0; i < n; i++) {
+#ifdef GAME_SPLR
+        if (sd[i].extension) LOG("ProgramSetShadersExt extension field %#llx in stage %d: unused by the host",
+                                 (unsigned long long)sd[i].extension, i);
+#else
         if (sd[i].reserved) die("ProgramSetShadersExt: unknown non-zero field %#llx in stage %d", (unsigned long long)sd[i].reserved, i);
+#endif
         plain[i] = (NVNshaderData){sd[i].data, sd[i].control};
     }
     return h_nvnProgramSetShaders(p, n, plain);
@@ -923,6 +966,7 @@ NVN(nvnEventBuilderSetStorage, void, NVNeventBuilder *b, const NVNmemoryPool *p,
 NVN(nvnEventInitialize, NVNboolean, NVNevent *e, const NVNeventBuilder *b) {
     const ev_builder_t *s = (const ev_builder_t *)b;
     if (!s->pool || !s->pool->mem) { LOG("【红】EventInitialize 没有存储"); return 0; }
+    totk_vpool_note_taken(s->pool);
     *(ev_t *)e = (ev_t){MAGIC('E', 'V', 'N', 'T'), (volatile uint32_t *)(s->pool->mem + s->off)}; return 1;
 }
 NVN(nvnEventFinalize, void, NVNevent *e) { ((ev_t *)e)->magic = 0; }
@@ -1069,6 +1113,7 @@ NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemory
     if (cmdlog_env()) LOG("[cmd] AddCommandMemory cb=%p size=%#zx (accounting only)", (void *)c, n);
     /* Command memory can be shared by independent recordings with distinct control memory. */
     uintptr_t base = (uintptr_t)(p ? ((const pool_t *)p)->mem : NULL) + (uintptr_t)off;
+    totk_vpool_note_taken((const pool_t *)p);
     CB(c)->cmd_base = base; CB(c)->game_size = n; CB(c)->cmd_used = 0; CB(c)->hw_used = 0;
 }
 // The SDK encodes handles in control memory (sdk+0x444530). Reusing that storage retires its copies.
@@ -1127,6 +1172,16 @@ static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
    DrawElements 12 words (index format, index address, 6-word draw macro, 1-word macro), DrawElementsBaseVertex 11 words,
    BindVertexAttribState 1+n words, BindVertexStreamState 16+n words, BindVertexBuffer 6 words each (address + limit). */
 static void hw_fix(cmd_t *o, size_t bytes) { o->hw_used += bytes; o->hw_used -= o->last_rec; o->last_rec = bytes; }
+/* A Switch 2 game's driver writes other sizes (nvn2_driver_sizes.h): HW_SIZE picks this build's, HW2 gives a call whose
+   Switch size was never measured (it counts our record) the Switch 2's. */
+#ifdef GAME_NS2
+#include "nvn2_driver_sizes.h"
+#define HW_SIZE(nvn1, nvn2) (nvn2)
+#define HW2(c, bytes) hw_fix(CB(c), bytes)
+#else
+#define HW_SIZE(nvn1, nvn2) (nvn1)
+#define HW2(c, bytes) ((void)0)
+#endif
 #include "nvn_record_compact.h"
 static int reclog_limit(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_RECLOG"); v = e ? atoi(e) : 0; } return v; }
 extern void runtime_frametrace_event(int kind) __attribute__((weak_import));   // "frametrace" diagnostic (Mac runtime)
@@ -1620,11 +1675,13 @@ void dm_nvn_inline_bulk_set(int v) {
    two uniform buffer binds (2 x 20) and one CallCommands: a call adds nothing to command memory (the driver puts it in
    control memory) and a copy adds the copied commands' hardware size. With our sizes every request was larger by 48
    bytes per inlined recording; the AreaMergeTarRenderer's 4,152-byte pool went past 4 KiB to 8 KiB and its private
-   32 KiB heap ran out near Zora's Domain (#1742: main+0x855560 writes through a NULL allocation). Breath of the Wild and
-   the Switch 2 games are not measured and keep the old accounting. */
+   32 KiB heap ran out near Zora's Domain (#1742: main+0x855560 writes through a NULL allocation). Breath of the Wild is
+   not measured and keeps the old accounting. The Switch 2's driver counts the same way: measured 2026-12-16 inside the
+   sdk of Breath of the Wild's Nintendo Switch 2 Edition (nvn2_driver_sizes.h), a call of a 48-byte recording adds 0
+   bytes of command memory, a copy 48. */
 static void inline_recording_body(NVNcommandBuffer *c, NVNcommandHandle hd);
 static void inline_recording(NVNcommandBuffer *c, NVNcommandHandle hd, int call) {
-#if defined(GAME_BOTW) || defined(GAME_NS2)
+#ifdef GAME_BOTW
     (void)call; inline_recording_body(c, hd);
 #else
     cmd_t *o = CB(c); size_t hw0 = o->hw_used;
@@ -1693,7 +1750,7 @@ NVN(nvnCommandBufferWaitEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVN
     memcpy(p + 8, &val, 8); memcpy(p + 16, &mm, 4); memcpy(p + 20, &v, 4);
 }
 NVN(nvnCommandBufferResetCounter, void, NVNcommandBuffer *c, NVNcounterType t) {
-    uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_RESET_COUNTER, 16); uint64_t tt = t; memcpy(p + 8, &tt, 8);
+    uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_RESET_COUNTER, 16); uint64_t tt = t; memcpy(p + 8, &tt, 8); HW2(c, NVN2_RESET_COUNTER);
 }
 // TOTK: TOTK_CMD_LOG=1 logs selected recorded commands; TOTK_CMD_LOG_FRAMES=a-b restricts it to a frame window (g_frame_pub)
 static int cmdlog_on(void) {
@@ -1703,14 +1760,14 @@ static int cmdlog_on(void) {
 }
 NVN(nvnCommandBufferReportCounter, void, NVNcommandBuffer *c, NVNcounterType t, NVNbufferAddress a) {
     if (cmdlog_on()) LOG("[cmd] F%llu ReportCounter type=%d addr=%#llx", (unsigned long long)g_frame_pub, (int)t, (unsigned long long)a);
-    uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, OP_REPORT_COUNTER, 24); uint64_t tt = t; memcpy(p + 8, &tt, 8); memcpy(p + 16, &a, 8);
+    uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, OP_REPORT_COUNTER, 24); uint64_t tt = t; memcpy(p + 8, &tt, 8); memcpy(p + 16, &a, 8); HW2(c, NVN2_REPORT_COUNTER);
 }
 static void vr_ublog(const char *kind, uint64_t dst, size_t n, uint64_t src, const void *data);
 NVN(nvnCommandBufferCopyBufferToBuffer, void, NVNcommandBuffer *c, NVNbufferAddress src, NVNbufferAddress dst, size_t n, int flags) {
     vr_ublog("copy", dst, n, src, NULL);
     (void)flags;
     uint8_t *p = cmd_alloc(CB(c), 32); put_hdr(p, OP_COPY_B2B, 32); uint64_t nn = n;
-    memcpy(p + 8, &src, 8); memcpy(p + 16, &dst, 8); memcpy(p + 24, &nn, 8);
+    memcpy(p + 8, &src, 8); memcpy(p + 16, &dst, 8); memcpy(p + 24, &nn, 8); HW2(c, NVN2_COPY_BUFFER);
 }
 // uniform 更新：数据在录制时拷进命令内存（NVN 语义：录制后调用方可改原数据），提交时写进缓冲
 // uniform update: the data is copied into command memory at record time (NVN semantics: the caller may modify the original data after recording) and written into the buffer at submit
@@ -1734,7 +1791,7 @@ NVN(nvnCommandBufferUpdateUniformBuffer, void, NVNcommandBuffer *c, NVNbufferAdd
     (void)bufsz;
     uint32_t sz = (uint32_t)(24 + n);
     uint8_t *p = cmd_alloc(CB(c), sz); put_hdr(p, OP_UPDATE_UB, (sz + 7) & ~7u);
-    uint64_t dst = buf + off, nn = n; memcpy(p + 8, &dst, 8); memcpy(p + 16, &nn, 8); memcpy(p + 24, data, n);
+    uint64_t dst = buf + off, nn = n; memcpy(p + 8, &dst, 8); memcpy(p + 16, &nn, 8); memcpy(p + 24, data, n); HW2(c, nvn2_update_uniform(n));
 }
 
 // ---------- 渲染命令：参数按 nvn_obj.h 的载荷格式录进命令内存，回放见 nvn_mtl.m ----------
@@ -1994,19 +2051,90 @@ NVN(nvnCommandBufferSetRenderTargets, void, NVNcommandBuffer *c, int n, const NV
 }
 
 NVN(nvnCommandBufferClearColor, void, NVNcommandBuffer *c, int index, const float *rgba, int mask) {
-    p_clear_color *r = REC(c, OP_CLEAR_COLOR, p_clear_color); r->index = index; r->mask = mask; memcpy(r->rgba, rgba, 16);
+    p_clear_color *r = REC(c, OP_CLEAR_COLOR, p_clear_color); r->index = index; r->mask = mask; memcpy(r->rgba, rgba, 16); HW2(c, NVN2_CLEAR_COLOR);
     if (cmdlog_on()) LOG("[cmd] F%llu ClearColor %d rgba=%g,%g,%g,%g mask=%#x", (unsigned long long)g_frame_pub, index, rgba[0], rgba[1], rgba[2], rgba[3], mask);
 }
 NVN(nvnCommandBufferClearDepthStencil, void, NVNcommandBuffer *c, float depth, uint32_t dmask, int stencil, int smask) {
     if (cmdlog_on()) LOG("[cmd] F%llu ClearDepthStencil depth=%g dmask=%u stencil=%d smask=%#x", (unsigned long long)g_frame_pub, depth, dmask, stencil, smask);
-    p_clear_ds *r = REC(c, OP_CLEAR_DS, p_clear_ds); *r = (p_clear_ds){depth, (int)B(dmask), stencil, smask};
+    p_clear_ds *r = REC(c, OP_CLEAR_DS, p_clear_ds); *r = (p_clear_ds){depth, (int)B(dmask), stencil, smask}; HW2(c, 0);
 }
-NVN(nvnCommandBufferSetViewports, void, NVNcommandBuffer *c, int first, int n, const float *v) {
+/* TOTK_VIEWPORT_SITES=1 (diagnostic, off by default; 2026-12-12: Pokopia at 21:9 drew its scene into a 1920-wide viewport
+   of 2520-wide targets): each distinct (game code, first viewport, render target) is logged once, with the guest return
+   chain, the address the game passed the rectangles from and the first rectangle. Which game object gives a pass its
+   viewport. Pokopia 2.0.1 calls this from its render state flush (main+0x17b69e0, the call at 0x17b6cb4) with its backend
+   context in x19 and the context's current render target set in x24 (hle_stack.S leaves x19-x28 alone); when the set
+   checks out (it is [ctx+0x18] + [ctx+0x24] * 0x268 and the viewport ints its +0x60 points at are this rectangle), the
+   line also names the set, its render target ([set+0x50], size at +0x58/+0x5c) and the address of those ints, which a
+   memory watch (mscan watch) can then follow. */
+static void viewport_set_text(char *out, size_t cap, const float *v, uint64_t ctx, uint64_t set, uint64_t *rt_out) {
+    uint64_t sets = 0, idx_word = 0, ints = 0, rt = 0, xy = 0, wh = 0, size = 0;
+    *rt_out = 0;
+    if (!vm_read8(ctx + 0x18, &sets) || !vm_read8(ctx + 0x20, &idx_word)) { snprintf(out, cap, "set=? (x19 %#llx is not a context)", (unsigned long long)ctx); return; }
+    int32_t idx = (int32_t)(idx_word >> 32);
+    if (idx < 0 || set != sets + (uint64_t)idx * 0x268) { snprintf(out, cap, "set=? (x24 %#llx is not [x19+0x18] + %d * 0x268)", (unsigned long long)set, idx); return; }
+    if (!vm_read8(set + 0x60, &ints) || !vm_read8(set + 0x50, &rt) || !vm_read8(ints, &xy) || !vm_read8(ints + 8, &wh)) { snprintf(out, cap, "set=%#llx unreadable", (unsigned long long)set); return; }
+    int32_t q[4] = {(int32_t)xy, (int32_t)(xy >> 32), (int32_t)wh, (int32_t)(wh >> 32)};
+    if (q[0] != (int32_t)v[0] || q[1] != (int32_t)v[1] || q[2] != (int32_t)v[2] || q[3] != (int32_t)v[3]) {
+        snprintf(out, cap, "set=%#llx ints=%#llx hold %d,%d,%d,%d (not this rectangle)", (unsigned long long)set, (unsigned long long)ints, q[0], q[1], q[2], q[3]); return;
+    }
+    if (rt) vm_read8(rt + 0x58, &size);
+    *rt_out = rt;
+    snprintf(out, cap, "set=%#llx rt=%#llx rt_size=%ux%u vp_ints=%#llx (%s)", (unsigned long long)set, (unsigned long long)rt,
+             (unsigned)size, (unsigned)(size >> 32), (unsigned long long)ints,
+             rt && ints == rt + 0x70 ? "rt+0x70" : ints == set + 0x168 ? "set+0x168" : "elsewhere");
+}
+static void viewport_site_log(const void *cb, int first, int n, const float *v, uint64_t g19, uint64_t g24) {
+    static int on = -1;
+    if (on < 0) on = getenv("TOTK_VIEWPORT_SITES") != NULL;
+    if (!on || n <= 0) return;
+    extern int runtime_module_offset(uint64_t pc, const char **name, uint64_t *off);
+    char chain[600], set_text[200]; int o = 0, k = 0; uint64_t key = 0, rt = 0;
+    chain[0] = 0;
+    viewport_set_text(set_text, sizeof set_text, v, g19, g24, &rt);
+    key = rt;
+    uint64_t *fp = (uint64_t *)__builtin_frame_address(0);
+    for (int i = 0; i < 32 && fp && !((uintptr_t)fp & 7) && k < 8; i++) {
+        const char *nm; uint64_t off;
+        if (runtime_module_offset(fp[1], &nm, &off)) {
+            if (k < 3) key = key * 1000003u + off;
+            k++;
+            if (o < (int)sizeof chain - 40) o += snprintf(chain + o, sizeof chain - o, " %s+%#llx", nm, (unsigned long long)off);
+        }
+        uint64_t *next = (uint64_t *)fp[0];
+        if (!next || next == fp) break;
+        fp = next;
+    }
+    key = key * 1000003u + (uint64_t)first;
+    for (int i = 0; i < 4; i++) key = key * 1000003u + (uint64_t)(int64_t)v[i];
+    enum { SEEN = 8192 };   /* open addressing; full = nothing more is logged */
+    static uint64_t seen[SEEN]; static int nseen; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    int log = 0;
+    if (!key) key = 1;
+    pthread_mutex_lock(&mu);
+    for (unsigned i = (unsigned)(key ^ (key >> 29)) % SEEN, j = 0; j < SEEN; j++, i = (i + 1) % SEEN) {
+        if (seen[i] == key) break;
+        if (!seen[i]) { if (nseen < SEEN * 3 / 4) { seen[i] = key; nseen++; log = 1; } break; }
+    }
+    pthread_mutex_unlock(&mu);
+    if (log) LOG("[vp-site] F%llu cb=%p first=%d n=%d from=%p vp=%g,%g,%g,%g %s chain:%s", (unsigned long long)g_frame_pub, cb,
+                 first, n, (const void *)v, v[0], v[1], v[2], v[3], set_text, chain);
+}
+static void viewports_record(NVNcommandBuffer *c, int first, int n, const float *v, uint64_t g19, uint64_t g24) {
     if (n < 0 || first + n > 16) { LOG("【红】SetViewports first=%d n=%d", first, n); return; }
+    viewport_site_log(c, first, n, v, g19, g24);
     p_viewports *r = REC(c, OP_VIEWPORTS, p_viewports); r->first = first; r->n = n;
     for (int i = 0; i < n; i++) memcpy(r->v[i], v + 4 * i, 16);
+    HW2(c, (size_t)NVN2_VIEWPORT * (size_t)n);
 }
-NVN(nvnCommandBufferSetScissor, void, NVNcommandBuffer *c, int x, int y, int w, int h) { *REC(c, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h}; }
+/* optnone: x19 and x24 are read before anything is kept in them (the diagnostic above checks what it read). Only this
+   entry is unoptimized; the recording is viewports_record's. */
+static void h_nvnCommandBufferSetViewports(NVNcommandBuffer *c, int first, int n, const float *v) __attribute__((optnone));
+NVN(nvnCommandBufferSetViewports, void, NVNcommandBuffer *c, int first, int n, const float *v) {
+    uint64_t g19, g24;
+    __asm__ volatile("mov %0, x19\n\tmov %1, x24" : "=r"(g19), "=r"(g24));
+    viewports_record(c, first, n, v, g19, g24);
+}
+NVN(nvnCommandBufferSetScissor, void, NVNcommandBuffer *c, int x, int y, int w, int h) { *REC(c, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h}; HW2(c, NVN2_SCISSOR); }
 
 /* CPU-only regression: independently recorded handles can share command storage. */
 void dm_nvn_probe_commands(void) {
@@ -2206,24 +2334,24 @@ void dm_nvn_probe_inline_bulk(void) {
     g_inline_bulk_negative = 0; atomic_store(&g_inline_bulk_on, saved);
     LOG("inline bulk probe: %u byte/accounting/growth/nesting/lifetime checks passed", checks);
 }
-NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; }
+NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; HW2(c, NVN2_DEPTH_RANGE); }
 // TOTK: the replay keeps one scissor / depth range (index 0); other indices only matter to shaders that
 // select a viewport index, so differing values there are reported instead of silently used.
 NVN(nvnCommandBufferSetViewport, void, NVNcommandBuffer *c, int x, int y, int w, int h) { float v[4] = {(float)x, (float)y, (float)w, (float)h}; h_nvnCommandBufferSetViewports(c, 0, 1, v); }
 NVN(nvnCommandBufferSetScissors, void, NVNcommandBuffer *c, int first, int n, const int *r) {
     if (first < 0 || n < 0 || first + n > 16) die("SetScissors first=%d n=%d", first, n);
     for (int i = 1; i < n; i++) if (memcmp(r + 4 * i, r, 16)) { static int once; if (!once++) LOG("【红】SetScissors: differing scissor %d ignored (single-scissor replay)", first + i); }
-    if (first == 0 && n > 0) h_nvnCommandBufferSetScissor(c, r[0], r[1], r[2], r[3]);
+    if (first == 0 && n > 0) { h_nvnCommandBufferSetScissor(c, r[0], r[1], r[2], r[3]); HW2(c, (size_t)NVN2_SCISSOR * (size_t)n); }
 }
 NVN(nvnCommandBufferSetDepthRanges, void, NVNcommandBuffer *c, int first, int n, const float *r) {
     if (first < 0 || n < 0 || first + n > 16) die("SetDepthRanges first=%d n=%d", first, n);
     for (int i = 1; i < n; i++) if (memcmp(r + 2 * i, r, 8)) { static int once; if (!once++) LOG("【红】SetDepthRanges: differing range %d ignored (single-range replay)", first + i); }
-    if (first == 0 && n > 0) h_nvnCommandBufferSetDepthRange(c, r[0], r[1]);
+    if (first == 0 && n > 0) { h_nvnCommandBufferSetDepthRange(c, r[0], r[1]); HW2(c, (size_t)NVN2_DEPTH_RANGE * (size_t)n); }
 }
-NVN(nvnCommandBufferSetDepthClamp, void, NVNcommandBuffer *c, uint32_t e) { REC(c, OP_DEPTH_CLAMP, p_flag)->value = B(e) != 0; }
+NVN(nvnCommandBufferSetDepthClamp, void, NVNcommandBuffer *c, uint32_t e) { REC(c, OP_DEPTH_CLAMP, p_flag)->value = B(e) != 0; HW2(c, NVN2_DEPTH_CLAMP); }
 NVN(nvnCommandBufferSetRenderEnable, void, NVNcommandBuffer *c, uint32_t e) {
     if (cmdlog_on()) LOG("[cmd] F%llu SetRenderEnable %d", (unsigned long long)g_frame_pub, B(e) != 0);
-    REC(c, OP_RENDER_ENABLE, p_flag)->value = B(e) != 0; }
+    REC(c, OP_RENDER_ENABLE, p_flag)->value = B(e) != 0; HW2(c, NVN2_RENDER_ENABLE); }
 // Conditional rendering (NVN SetRenderEnableConditional): rendering is enabled when the two NVNcounterData.counter values at
 // addr / addr+16 compare equal (mode 0) or not equal (mode 1). TOTK gates most of its ClearColor commands with it: the CPU
 // writes counter=1 to request a clear and the TIMESTAMP_TOP report issued right after the clear resets it to 0, so the
@@ -2234,10 +2362,10 @@ NVN(nvnCommandBufferSetRenderEnableConditional, void, NVNcommandBuffer *c, NVNco
         LOG("[cmd] F%llu SetRenderEnableConditional mode=%d addr=%#llx mapped=%d x=%llu/%llu y=%llu/%llu", (unsigned long long)g_frame_pub, (int)m, (unsigned long long)a, ok,
             (unsigned long long)x, (unsigned long long)xt, (unsigned long long)y, (unsigned long long)yt); }
     if ((int)m != 0 && (int)m != 1) die("SetRenderEnableConditional: unknown mode %d", (int)m);
-    p_render_cond *r = REC(c, OP_RENDER_COND, p_render_cond); r->mode = (int32_t)m; r->pad = 0; r->addr = a;
+    p_render_cond *r = REC(c, OP_RENDER_COND, p_render_cond); r->mode = (int32_t)m; r->pad = 0; r->addr = a; HW2(c, NVN2_RENDER_ENABLE_COND);
 }
 // Rasterizer discard runs vertex work without rasterising; with no transform feedback that is the same as not drawing.
-NVN(nvnCommandBufferSetRasterizerDiscard, void, NVNcommandBuffer *c, uint32_t e) { REC(c, OP_RASTER_DISCARD, p_flag)->value = B(e) != 0; }
+NVN(nvnCommandBufferSetRasterizerDiscard, void, NVNcommandBuffer *c, uint32_t e) { REC(c, OP_RASTER_DISCARD, p_flag)->value = B(e) != 0; HW2(c, NVN2_RASTER_DISCARD); }
 /* TOTK diagnostic: TOTK_BINDPROG_LOG=<frame_lo>-<frame_hi> prints every BindProgram of those frames with the program object, its
    vertex-stage shader data address and the guest call chain (module+offset), so a program choice can be traced to game code. */
 static uint64_t g_frame;
@@ -2284,8 +2412,11 @@ NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p,
     *REC(c, OP_BIND_PROGRAM, p_bind_program) = (p_bind_program){(const prog_t *)p, stages};
     bindprog_log((const prog_t *)p, stages);
 }
-static void bind_state(NVNcommandBuffer *c, int kind, const void *st, size_t n) { p_bind_state *r = REC(c, OP_BIND_STATE, p_bind_state); r->kind = kind; memcpy(r->bytes, st, n); }
+static void bind_state(NVNcommandBuffer *c, int kind, const void *st, size_t n) { p_bind_state *r = REC(c, OP_BIND_STATE, p_bind_state); r->kind = kind; memcpy(r->bytes, st, n); HW2(c, nvn2_state(kind)); }
 NVN(nvnCommandBufferBindBlendState, void, NVNcommandBuffer *c, const NVNblendState *st) { bind_state(c, 0, st, sizeof(blend_st)); }
+#ifdef GAME_SPLR
+NVN(nvnCommandBufferSetAlphaRef, void, NVNcommandBuffer *c, float ref) { bind_state(c, 6, &ref, sizeof ref); }
+#endif
 NVN(nvnCommandBufferBindColorState, void, NVNcommandBuffer *c, const NVNcolorState *st) { bind_state(c, 1, st, sizeof(color_st)); }
 NVN(nvnCommandBufferBindChannelMaskState, void, NVNcommandBuffer *c, const NVNchannelMaskState *st) { bind_state(c, 2, st, sizeof(chmask_st)); }
 NVN(nvnCommandBufferBindMultisampleState, void, NVNcommandBuffer *c, const NVNmultisampleState *st) { bind_state(c, 3, st, sizeof(ms_st)); }
@@ -2293,29 +2424,29 @@ NVN(nvnCommandBufferBindPolygonState, void, NVNcommandBuffer *c, const NVNpolygo
 NVN(nvnCommandBufferBindDepthStencilState, void, NVNcommandBuffer *c, const NVNdepthStencilState *st) { bind_state(c, 5, st, sizeof(ds_st)); }
 NVN(nvnCommandBufferBindVertexAttribState, void, NVNcommandBuffer *c, int n, const NVNvertexAttribState *st) {
     if (n < 0 || n > 16) { LOG("【红】BindVertexAttribState n=%d", n); return; }
-    p_bind_vattr *r = RECN(c, OP_BIND_VATTR, p_bind_vattr, st, n); r->first = 0; r->n = n; memcpy(r->st, st, 4 * n); hw_fix(CB(c), 68);   /* the driver always writes all 16 attribute formats (unused = disabled): 17 words */
+    p_bind_vattr *r = RECN(c, OP_BIND_VATTR, p_bind_vattr, st, n); r->first = 0; r->n = n; memcpy(r->st, st, 4 * n); hw_fix(CB(c), HW_SIZE(68, nvn2_vattr(n)));   /* the driver always writes all 16 attribute formats (unused = disabled): 17 words */
 }
 NVN(nvnCommandBufferBindVertexStreamState, void, NVNcommandBuffer *c, int n, const NVNvertexStreamState *st) {
     if (n < 0 || n > 16) { LOG("【红】BindVertexStreamState n=%d", n); return; }
-    p_bind_vstream *r = RECN(c, OP_BIND_VSTREAM, p_bind_vstream, st, n); r->first = 0; r->n = n; memcpy(r->st, st, 8 * n); hw_fix(CB(c), 4 * (16 + (size_t)n));
+    p_bind_vstream *r = RECN(c, OP_BIND_VSTREAM, p_bind_vstream, st, n); r->first = 0; r->n = n; memcpy(r->st, st, 8 * n); hw_fix(CB(c), HW_SIZE(4 * (16 + (size_t)n), nvn2_vstream(n)));
 }
 NVN(nvnCommandBufferBindVertexBuffers, void, NVNcommandBuffer *c, int first, int n, const NVNbufferRange *rg) {
     if (n < 0 || first + n > 16) { LOG("【红】BindVertexBuffers first=%d n=%d", first, n); return; }
-    p_bind_vbuf *r = RECN(c, OP_BIND_VBUF, p_bind_vbuf, r, n); r->first = first; r->n = n; memcpy(r->r, rg, sizeof *rg * n); hw_fix(CB(c), 24 * (size_t)n);
+    p_bind_vbuf *r = RECN(c, OP_BIND_VBUF, p_bind_vbuf, r, n); r->first = first; r->n = n; memcpy(r->r, rg, sizeof *rg * n); hw_fix(CB(c), HW_SIZE(24 * (size_t)n, nvn2_vbuf(n)));
 }
 /* NVN2 task (6) and mesh (7) use our reserved stage slots 3 and 4. */
 static inline NVNshaderStage st_host(NVNshaderStage st) { return (unsigned)st == 6 ? 3 : (unsigned)st == 7 ? 4 : st; }
 NVN(nvnCommandBufferBindUniformBuffer, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNbufferAddress a, size_t n) { st=st_host(st);
-    *REC(c, OP_BIND_UBO, p_bind_buf) = (p_bind_buf){st, i, a, n}; hw_fix(CB(c), 20);   /* CB_SIZE/ADDRESS (4 words) + CB_BIND (1) */
+    *REC(c, OP_BIND_UBO, p_bind_buf) = (p_bind_buf){st, i, a, n}; hw_fix(CB(c), HW_SIZE(20, nvn2_ubo(st)));   /* CB_SIZE/ADDRESS (4 words) + CB_BIND (1) */
 }
 NVN(nvnCommandBufferBindUniformBuffers, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNbufferRange *rg) { st=st_host(st);
-    for (int i = 0; i < n; i++) { *REC(c, OP_BIND_UBO, p_bind_buf) = (p_bind_buf){st, first + i, rg[i].address, rg[i].size}; hw_fix(CB(c), 20); }
+    for (int i = 0; i < n; i++) { *REC(c, OP_BIND_UBO, p_bind_buf) = (p_bind_buf){st, first + i, rg[i].address, rg[i].size}; hw_fix(CB(c), HW_SIZE(20, nvn2_ubo_of(st, i))); }
 }
 NVN(nvnCommandBufferBindStorageBuffer, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNbufferAddress a, size_t n) { st=st_host(st);
-    *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st, i, a, n}; hw_fix(CB(c), 20);   /* macro 16 (1 word) + CB_DATA address/size (4) */
+    *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st, i, a, n}; hw_fix(CB(c), HW_SIZE(20, nvn2_ssbo(st)));   /* macro 16 (1 word) + CB_DATA address/size (4) */
 }
 NVN(nvnCommandBufferBindStorageBuffers, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNbufferRange *rg) { st=st_host(st);
-    for (int i = 0; i < n; i++) { *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st, first + i, rg[i].address, rg[i].size}; hw_fix(CB(c), 20); }
+    for (int i = 0; i < n; i++) { *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st, first + i, rg[i].address, rg[i].size}; hw_fix(CB(c), HW_SIZE(20, nvn2_ssbo_of(st, i))); }
 }
 /* DM_NVN_LIFELOG (totk_lifelog.h): one bound handle of a followed texture; for a deferred bind the logged id is the
    value at record time, the replay's "use" lines show the one resolved at submit. */
@@ -2354,7 +2485,7 @@ static void bind_handles_rec(NVNcommandBuffer *c, int op, int st, int first, int
         }
     }
     if (totk_life_on() && (op == OP_BIND_TEX || op == OP_BIND_IMG)) for (int k = 0; k < n; k++) life_bind(c, op, st, first + k, h + k, deferred);
-    hw_fix(CB(c), 16 + 4 * (size_t)n);   /* macro 7 + method 0x1a2c + CB_POS and one 32-bit handle word per binding (64-bit handles: callers override with 16 + 8n) */
+    hw_fix(CB(c), HW_SIZE(16 + 4 * (size_t)n, nvn2_handles(st, n)));   /* macro 7 + method 0x1a2c + CB_POS and one 32-bit handle word per binding (64-bit handles: callers override with 16 + 8n) */
 }
 static void bind_handles(NVNcommandBuffer *c, int op, int st, int first, int n, const uint64_t *h) { bind_handles_rec(c, op, st, first, n, h, 0); }
 /* NVN 55 *Deferred binds (totk_nvn_ext.c): the original driver (sdk+0x46cc00 BindTexturesDeferred) only writes a control
@@ -2367,6 +2498,7 @@ static void bind_handles(NVNcommandBuffer *c, int op, int st, int first, int n, 
 void nvn_bind_handles_deferred(NVNcommandBuffer *c, int op, int st, int first, int n, const uint64_t *h, size_t hw_bytes) {
     bind_handles_rec(c, op, st, first, n, h, 1);
     if (hw_bytes && n >= 0 && n <= 32) hw_fix(CB(c), hw_bytes);
+    if (n >= 0 && n <= 32) HW2(c, 0);   /* the Switch 2 driver: 16 bytes of control memory, no command memory */
 }
 static _Atomic int g_def_on = -1;                   // TOTK_DEFERRED_BINDS=0 / runtime flag "deferred 0": keep the record-time handles (A/B)
 static uint64_t g_def_n, g_def_changed, g_def_logged, g_def_ns;
@@ -2394,22 +2526,22 @@ static void resolve_deferred(const uint8_t *p, int depth) {   // read the handle
 // 图像（可写贴图）：句柄 = 贴图池号（GetImageHandle 原样返回；游戏不调 RegisterImage，图像与贴图共用登记）
 // Image (writable texture): handle = texture pool index (GetImageHandle returns it as-is; the game does not call RegisterImage, images and textures share registration)
 NVN(nvnCommandBufferBindImages, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNimageHandle *h) {
-    bind_handles(c, OP_BIND_IMG, st, first, n, (const uint64_t *)h); if (n >= 0 && n <= 32) hw_fix(CB(c), 16 + 8 * (size_t)n);
+    bind_handles(c, OP_BIND_IMG, st, first, n, (const uint64_t *)h); if (n >= 0 && n <= 32) hw_fix(CB(c), HW_SIZE(16 + 8 * (size_t)n, nvn2_handles(st, n)));
 }
 NVN(nvnCommandBufferBindSeparateTextures, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNseparateTextureHandle *h) {
-    bind_handles(c, OP_BIND_TEX, st, first, n, (const uint64_t *)h); if (n >= 0 && n <= 32) hw_fix(CB(c), 16 + 8 * (size_t)n);
+    bind_handles(c, OP_BIND_TEX, st, first, n, (const uint64_t *)h); if (n >= 0 && n <= 32) hw_fix(CB(c), HW_SIZE(16 + 8 * (size_t)n, nvn2_handles(st, n)));
 }
 NVN(nvnCommandBufferBindSeparateSamplers, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNseparateSamplerHandle *h) {
-    bind_handles(c, OP_BIND_SAMP, st, first, n, (const uint64_t *)h); if (n >= 0 && n <= 32) hw_fix(CB(c), 16 + 8 * (size_t)n);
+    bind_handles(c, OP_BIND_SAMP, st, first, n, (const uint64_t *)h); if (n >= 0 && n <= 32) hw_fix(CB(c), HW_SIZE(16 + 8 * (size_t)n, nvn2_handles(st, n)));
 }
 NVN(nvnCommandBufferBindSeparateSampler, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNseparateSamplerHandle h) {
-    bind_handles(c, OP_BIND_SAMP, st, i, 1, &h.value); hw_fix(CB(c), 24);
+    bind_handles(c, OP_BIND_SAMP, st, i, 1, &h.value); hw_fix(CB(c), HW_SIZE(24, nvn2_handle(st)));
 }
 // TOTK: combined texture handles share the texture slots with separate textures (sampler id in bits 20+).
-NVN(nvnCommandBufferBindTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNtextureHandle h) { uint64_t v = h; bind_handles(c, OP_BIND_TEX, st, i, 1, &v); }
+NVN(nvnCommandBufferBindTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNtextureHandle h) { uint64_t v = h; bind_handles(c, OP_BIND_TEX, st, i, 1, &v); HW2(c, nvn2_handle(st)); }
 NVN(nvnCommandBufferBindTextures, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNtextureHandle *h) { bind_handles(c, OP_BIND_TEX, st, first, n, (const uint64_t *)h); }
-NVN(nvnCommandBufferBindImage, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNimageHandle h) { uint64_t v = h; bind_handles(c, OP_BIND_IMG, st, i, 1, &v); hw_fix(CB(c), 24); }
-NVN(nvnCommandBufferBindSeparateTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNseparateTextureHandle h) { bind_handles(c, OP_BIND_TEX, st, i, 1, &h.value); hw_fix(CB(c), 24); }
+NVN(nvnCommandBufferBindImage, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNimageHandle h) { uint64_t v = h; bind_handles(c, OP_BIND_IMG, st, i, 1, &v); hw_fix(CB(c), HW_SIZE(24, nvn2_image(st))); }
+NVN(nvnCommandBufferBindSeparateTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNseparateTextureHandle h) { bind_handles(c, OP_BIND_TEX, st, i, 1, &h.value); hw_fix(CB(c), HW_SIZE(24, nvn2_handle(st))); }
 NVN(nvnCommandBufferBindVertexBuffer, void, NVNcommandBuffer *c, int i, NVNbufferAddress a, size_t n) { NVNbufferRange r = {a, n}; h_nvnCommandBufferBindVertexBuffers(c, i, 1, &r); }
 /* CPU-only regression: deferred binds take the handles the game's array holds at submit, also through CallCommands;
    immediate binds keep the recorded value. TOTK_PROBE_NEGATIVE=1 skips the submit-time read and must fail. */
@@ -2457,13 +2589,13 @@ void dm_nvn_probe_deferred_binds(void) {
     h_nvnCommandBufferAddControlMemory(&caller, control[0], sizeof control[0]);
     h_nvnCommandBufferFinalize(&cb); h_nvnCommandBufferFinalize(&caller);
 }
-NVN(nvnCommandBufferSetStencilValueMask, void, NVNcommandBuffer *c, NVNface f, int m) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, m, 0, 0, 0}; }
-NVN(nvnCommandBufferSetStencilMask, void, NVNcommandBuffer *c, NVNface f, int m) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, 0, m, 0, 1}; }
-NVN(nvnCommandBufferSetStencilRef, void, NVNcommandBuffer *c, NVNface f, int v) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, 0, 0, v, 2}; }
+NVN(nvnCommandBufferSetStencilValueMask, void, NVNcommandBuffer *c, NVNface f, int m) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, m, 0, 0, 0}; HW2(c, nvn2_stencil(f)); }
+NVN(nvnCommandBufferSetStencilMask, void, NVNcommandBuffer *c, NVNface f, int m) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, 0, m, 0, 1}; HW2(c, nvn2_stencil(f)); }
+NVN(nvnCommandBufferSetStencilRef, void, NVNcommandBuffer *c, NVNface f, int v) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, 0, 0, v, 2}; HW2(c, nvn2_stencil(f)); }
 NVN(nvnCommandBufferSetPolygonOffsetClamp, void, NVNcommandBuffer *c, float fa, float un, float cl) {
-    *REC(c, OP_POLY_OFFSET, p_poly_offset) = (p_poly_offset){fa, un, cl};
+    *REC(c, OP_POLY_OFFSET, p_poly_offset) = (p_poly_offset){fa, un, cl}; HW2(c, NVN2_POLYGON_OFFSET);
 }
-NVN_NOPROTO(nvnCommandBufferDrawMeshTasksIndirect, void, NVNcommandBuffer *c, NVNbufferAddress indirect) { record_draw(c, &(p_draw){.prim=0x40,.count=1,.instances=1,.ind=indirect}, NULL); }
+NVN_NOPROTO(nvnCommandBufferDrawMeshTasksIndirect, void, NVNcommandBuffer *c, NVNbufferAddress indirect) { record_draw(c, &(p_draw){.prim=0x40,.count=1,.instances=1,.ind=indirect}, NULL); HW2(c, NVN2_DRAW_MESH_TASKS_INDIRECT); }
 /* Metal has no NVN per-tile fragment shading-rate image. The Mac backend
    evaluates every covered pixel at full rate, preserving full rendering quality
    rather than reducing resolution. This is a performance difference from NVN
@@ -2476,17 +2608,17 @@ NVN_NOPROTO(nvnCommandBufferShadingRateImagePalette, void, NVNcommandBuffer *c, 
     (void)c; (void)first; (void)count; (void)entries;
 }
 NVN_NOPROTO(nvnCommandBufferSetShadingRatePaletteMode, void, NVNcommandBuffer *c, int mode) { (void)c; (void)mode; }
-NVN_NOPROTO(nvnCommandBufferDrawMeshTasks, void, NVNcommandBuffer *c, int first, int count) { record_draw(c, &(p_draw){.prim=0x40,.first=first,.count=count,.instances=1}, NULL); }
-NVN(nvnCommandBufferDrawArrays, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, int first, int n) { record_draw(c, &(p_draw){pr, first, n, 0, 1}, NULL); }
+NVN_NOPROTO(nvnCommandBufferDrawMeshTasks, void, NVNcommandBuffer *c, int first, int count) { record_draw(c, &(p_draw){.prim=0x40,.first=first,.count=count,.instances=1}, NULL); HW2(c, NVN2_DRAW_MESH_TASKS); }
+NVN(nvnCommandBufferDrawArrays, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, int first, int n) { record_draw(c, &(p_draw){pr, first, n, 0, 1}, NULL); HW2(c, NVN2_DRAW_ARRAYS); }
 NVN(nvnCommandBufferDrawArraysInstanced, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, int first, int n, int bi, int inst) {
     if (inst <= 0) return;   // NVN: zero instances draw nothing
-    record_draw(c, &(p_draw){pr, first, n, bi, inst}, NULL);
+    record_draw(c, &(p_draw){pr, first, n, bi, inst}, NULL); HW2(c, nvn2_draw_arrays_instanced(bi));
 }
 NVN(nvnCommandBufferDrawElements, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, int n, NVNbufferAddress ib) {
-    record_draw(c, NULL, &(p_draw_idx){pr, it, n, 0, 0, 1, ib}); hw_fix(CB(c), 48);
+    record_draw(c, NULL, &(p_draw_idx){pr, it, n, 0, 0, 1, ib}); hw_fix(CB(c), HW_SIZE(48, NVN2_DRAW_ELEMENTS));
 }
 NVN(nvnCommandBufferDrawElementsBaseVertex, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, int n, NVNbufferAddress ib, int bv) {
-    record_draw(c, NULL, &(p_draw_idx){pr, it, n, bv, 0, 1, ib}); hw_fix(CB(c), 44);
+    record_draw(c, NULL, &(p_draw_idx){pr, it, n, bv, 0, 1, ib}); hw_fix(CB(c), HW_SIZE(44, nvn2_draw_base_vertex(bv)));
 }
 /* Indirect: the 20-byte record at ind is NVN's DrawElementsIndirectData {count, instances, first index, base vertex, base
    instance}, Metal's MTLDrawIndexedPrimitivesIndirectArguments; the GPU reads it when the draw runs, so a record an earlier
@@ -2495,10 +2627,10 @@ NVN(nvnCommandBufferDrawElementsBaseVertex, void, NVNcommandBuffer *c, NVNdrawPr
    instance}, Metal's MTLDrawPrimitivesIndirectArguments (nvn_mtl.m draw_inner). Pokemon Pokopia calls it; seedds/nxnative
    records it the same way (MIT). */
 NVN(nvnCommandBufferDrawArraysIndirect, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNbufferAddress ind) {
-    record_draw(c, &(p_draw){pr, 0, 0, 0, 1, 0, ind}, NULL); hw_fix(CB(c), 40);
+    record_draw(c, &(p_draw){pr, 0, 0, 0, 1, 0, ind}, NULL); hw_fix(CB(c), HW_SIZE(40, NVN2_DRAW_ARRAYS_INDIRECT));
 }
 NVN(nvnCommandBufferDrawElementsIndirect, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, NVNbufferAddress ib, NVNbufferAddress ind) {
-    record_draw(c, NULL, &(p_draw_idx){pr, it, 0, 0, 0, 1, ib, ind}); hw_fix(CB(c), 48);
+    record_draw(c, NULL, &(p_draw_idx){pr, it, 0, 0, 0, 1, ib, ind}); hw_fix(CB(c), HW_SIZE(48, NVN2_DRAW_ELEMENTS_INDIRECT));
 }
 #ifdef GAME_NS2
 /* NVN2 push constants: (command buffer, a word seen 0, byte offset, size, data); from seedds/nxnative a7bd05f4 (MIT).
@@ -2508,32 +2640,33 @@ static void push_const(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t of
     if (w) { static int once; if (!once++) LOG("[RED] push constants with the word before the offset %#llx: its meaning is not known", (unsigned long long)w); }
     if (off + n > NVN_PUSH_SIZE || !data) { static int k; if (k++ < 8) LOG("[RED] push constants at %#llx + %#llx: beyond the host's %#x-byte block, dropped", (unsigned long long)off, (unsigned long long)n, NVN_PUSH_SIZE); return; }
     p_push_const *r = RECN(c, OP_PUSH_CONST, p_push_const, data, n); r->compute = (uint16_t)compute; r->offset = (uint16_t)off; r->size = (uint32_t)n; memcpy(r->data, data, n);
+    HW2(c, compute ? 0 : nvn2_push_graphics(n));
 }
 NVN_NOPROTO(nvnCommandBufferPushGraphicsConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 0, w, off, n, data); }
 NVN_NOPROTO(nvnCommandBufferPushComputeConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 1, w, off, n, data); }
 #endif
 NVN(nvnCommandBufferDrawElementsInstanced, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, int n, NVNbufferAddress ib,
     int bv, int bi, int inst) {
-    record_draw(c, NULL, &(p_draw_idx){pr, it, n, bv, bi, inst, ib}); hw_fix(CB(c), 44);   /* assumed: same 6-parameter draw macro as the base-vertex form (unverified) */
+    record_draw(c, NULL, &(p_draw_idx){pr, it, n, bv, bi, inst, ib}); hw_fix(CB(c), HW_SIZE(44, nvn2_draw_elements_instanced(bv, bi)));   /* assumed: same 6-parameter draw macro as the base-vertex form (unverified) */
 }
 NVN(nvnCommandBufferDispatchCompute, void, NVNcommandBuffer *c, int x, int y, int z) {
     // 跳板是尾跳（br），这里的返回地址就是游戏里的调用点
     // The thunk is a tail jump (br), so the return address here is the call site in the game
-    *REC(c, OP_DISPATCH, p_dispatch) = (p_dispatch){x, y, z, (uint64_t)__builtin_return_address(0), 0};
+    *REC(c, OP_DISPATCH, p_dispatch) = (p_dispatch){x, y, z, (uint64_t)__builtin_return_address(0), 0}; HW2(c, 0);
 }
 NVN(nvnCommandBufferDispatchComputeIndirect, void, NVNcommandBuffer *c, NVNbufferAddress indirect) {
-    *REC(c, OP_DISPATCH, p_dispatch) = (p_dispatch){.caller=(uint64_t)__builtin_return_address(0), .indirect=indirect};
+    *REC(c, OP_DISPATCH, p_dispatch) = (p_dispatch){.caller=(uint64_t)__builtin_return_address(0), .indirect=indirect}; HW2(c, 0);
 }
-NVN(nvnCommandBufferBarrier, void, NVNcommandBuffer *c, int bits) { *(int32_t *)rec(c, OP_BARRIER, 8) = bits; }
+NVN(nvnCommandBufferBarrier, void, NVNcommandBuffer *c, int bits) { *(int32_t *)rec(c, OP_BARRIER, 8) = bits; HW2(c, nvn2_barrier(bits)); }
 NVN(nvnCommandBufferClearBuffer, void, NVNcommandBuffer *c, NVNbufferAddress address, size_t size, uint32_t value) {
-    if ((address | size) & 3) { LOG("[RED] ClearBuffer range must be word aligned"); abort(); }
-    uint64_t *r = rec(c, OP_CLEAR_BUF, 24); r[0] = address; r[1] = size; r[2] = value;
+    if ((address | size) & 3) { LOG("[RED] ClearBuffer range must be word aligned"); mng_abort("exit-clear-align", "ClearBuffer's range is not word aligned"); }
+    uint64_t *r = rec(c, OP_CLEAR_BUF, 24); r[0] = address; r[1] = size; r[2] = value; HW2(c, NVN2_CLEAR_BUFFER);
 }
 NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtexturePool *p) {
     { static int on = -1, left = 20; static const void *last; if (on < 0) on = getenv("TOTK_BIND_TRACE") != NULL;   // diagnostic: changes of the bound texture pool
       if (on && p != last && left > 0) { left--; last = p; LOG("[pool] F%llu SetTexturePool %p (%d descriptors)", (unsigned long long)g_frame, (const void *)p, p ? ((const dpool_t *)p)->n : 0); } }
-    REC(c, OP_SET_TEX_POOL, p_set_pool)->pool = (const dpool_t *)p; cb_pool_set(c, 1, dpool_base(g_tpb, g_ntpb, p)); }
-NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; cb_pool_set(c, 0, dpool_base(g_spb, g_nspb, p)); }
+    REC(c, OP_SET_TEX_POOL, p_set_pool)->pool = (const dpool_t *)p; HW2(c, 0); cb_pool_set(c, 1, dpool_base(g_tpb, g_ntpb, p)); }
+NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; HW2(c, 0); cb_pool_set(c, 0, dpool_base(g_spb, g_nspb, p)); }
 
 NVN(nvnCommandBufferCopyBufferToTexture, void, NVNcommandBuffer *c, NVNbufferAddress src, const NVNtexture *t, const NVNtextureView *v,
     const NVNcopyRegion *r, int flags) {
@@ -2556,11 +2689,11 @@ NVN(nvnCommandBufferCopyTextureToTexture, void, NVNcommandBuffer *c, const NVNte
     p_copy_t2t *o = REC(c, OP_COPY_T2T, p_copy_t2t); o->src = tex_pin(s); o->dst = tex_pin(d);
     copy_view(&o->sv, &o->has_sv, sv); copy_view(&o->dv, &o->has_dv, dv); o->sr = *sr; o->dr = *dr; o->flags = flags;
 }
-NVN(nvnCommandBufferSetCopyRowStride, void, NVNcommandBuffer *c, ptrdiff_t st) { *REC(c, OP_COPY_STRIDE, p_copy_stride) = (p_copy_stride){st, 0, 0}; }
+NVN(nvnCommandBufferSetCopyRowStride, void, NVNcommandBuffer *c, ptrdiff_t st) { *REC(c, OP_COPY_STRIDE, p_copy_stride) = (p_copy_stride){st, 0, 0}; HW2(c, 0); }
 /* The bytes between the 2D images of a 3D texture or an array copied to or from a buffer (0 = rows x row stride, packed);
    Pokemon Pokopia calls it (seedds/nxnative records it the same way, MIT). nvn_mtl.m copy_b2t / copy_t2b. */
-NVN(nvnCommandBufferSetCopyImageStride, void, NVNcommandBuffer *c, ptrdiff_t st) { *REC(c, OP_COPY_STRIDE, p_copy_stride) = (p_copy_stride){st, 1, 0}; }
-NVN(nvnCommandBufferSetBlendColor, void, NVNcommandBuffer *c, const float *v) { memcpy(REC(c, OP_BLEND_COLOR, p_blend_color)->rgba, v, 16); }
+NVN(nvnCommandBufferSetCopyImageStride, void, NVNcommandBuffer *c, ptrdiff_t st) { *REC(c, OP_COPY_STRIDE, p_copy_stride) = (p_copy_stride){st, 1, 0}; HW2(c, 0); }
+NVN(nvnCommandBufferSetBlendColor, void, NVNcommandBuffer *c, const float *v) { memcpy(REC(c, OP_BLEND_COLOR, p_blend_color)->rgba, v, 16); HW2(c, NVN2_BLEND_COLOR); }
 
 // ---------- 状态对象：就地打包（nvn_obj.h） ----------
 // ---------- State objects: packed in place (nvn_obj.h) ----------
@@ -3058,6 +3191,9 @@ static void set_time_constraint(uint64_t period_ns);
 static void rt_comp_tick(uint64_t period_ns);
 static int g_uncapped;   // TOTK_UNCAPPED configured, see present_cfg; suspended while frame interpolation paces the game (uncapped_now)
 static int g_paced_hz;   // the display-following rate, used instead of the uncapped clock while interpolation paces the game
+#ifdef GAME_SPLR
+static int g_hz = -1;
+#endif
 #include "totk_mfx_mode.h"   /* totk_mfx.m: frame interpolation mode of this game frame (TOTK_MFX, key 2) */
 /* TOTK: frame interpolation at 30 fps or at half the refresh rate paces the game itself, so it suspends the uncapped mode;
    the uncapped interpolation mode keeps it. Key 2 cycles the modes at run time (2026-10-16 night). */
@@ -3086,7 +3222,7 @@ static int phone_holds_30(void) {
 }
 int runtime_phone_fps(void) { return phone_holds_30() ? 30 : 60; }
 void runtime_phone_fps_set(int fps) { atomic_store(&g_phone_hold30, fps == 30); fprintf(stderr, "[totk] phone frame rate: %s\n", fps == 30 ? "held at 30" : "up to 60"); }
-/* The frame lock (the Mac settings panel, runtime/settings_panel.h; user 2026-10-25 "锁帧"): 0 off, 30, 40, 60, 72, 90 or 120. The game is
+/* The frame lock (the Mac settings panel, runtime/settings_panel.h; user 2026-10-25 "锁帧"): 0 off, 30, 40, 45, 60, 72, 90 or 120. The game is
    then paced at exactly that rate as the 30 fps hold above does it (display ticks where the rate divides the display's,
    our own clock otherwise), with the uncapped clock suspended; the real-time frame step keeps game speed right. A movie
    or the phone's 30 fps hold still wins; so do the interpolation modes that hold the game (30+30, 40+40, 50+50), which the
@@ -3105,7 +3241,17 @@ static int game_hold_fps(void) {
     if (cut > 0) return cut;
     if (runtime_game_fps_limit() == 30 || phone_holds_30()) return 30;
     int m = mfx_hold_fps(mfx_enabled());
+#ifdef GAME_SPLR
+    int rate = m ? m : atomic_load(&g_fps_lock);
+#if !TARGET_OS_IPHONE
+    /* Keep the physical refresh rate for present_ticks. A 120 Hz screen
+       needs two refreshes per game frame even with TOTK_UNCAPPED=0. */
+    if (rate > 60 || (!rate && !g_uncapped && g_hz == 60 && g_paced_hz > 60)) rate = 60;
+#endif
+    return rate;
+#else
     return m ? m : atomic_load(&g_fps_lock);
+#endif
 }
 /* The leaderboard's pacing (runtime/board_upload.h): interp is the interpolation mode as the game's held rate (1: on
    without a held rate, 0: off); lock is the rate the game is held at without interpolation (0: not held). */
@@ -3162,11 +3308,14 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         static uint64_t rt_period; uint64_t period = present_period(o);
         if (period && rt_period != period) { rt_period = period; set_time_constraint(period); }
         rt_comp_tick(period);
-        if (mtl_link_active() && !uncapped_now() && !mfx_own_clock()) { if (mtl_link_wait_tick(period ? 2 * period : 33333333ull, present_ticks(o))) o->follow = pace_follow_on(); else if (wait) sleep_until_ns(at); }   // DM_PRESENT_LINK：节拍完全跟显示节拍（跑得快就等下一拍，落后立刻走）；自己的 60 Hz 时钟只作等不到节拍时的兜底 | DM_PRESENT_LINK: pacing fully follows the display link (wait for the next display-link tick when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
+        int link_paced = mtl_link_active() && !uncapped_now() && !mfx_own_clock();
+        mtl_link_paced_ticks(link_paced ? present_ticks(o) : 0);   // the display link holds this frame's picture for its whole-refresh period when it spans two or more (#2389, nvn_mtl.m)
+        if (link_paced) { if (mtl_link_wait_tick(period ? 2 * period : 33333333ull, present_ticks(o))) o->follow = pace_follow_on(); else if (wait) sleep_until_ns(at); }   // DM_PRESENT_LINK：节拍完全跟显示节拍（跑得快就等下一拍，落后立刻走）；自己的 60 Hz 时钟只作等不到节拍时的兜底 | DM_PRESENT_LINK: pacing fully follows the display link (wait for the next display-link tick when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
         else if (wait) sleep_until_ns(at);
     } else {   // DM_DETCLOCK_PACE=1（画面闸门用）：客体时钟按帧走的同时，每帧墙钟不短于一个步长——帧数与游戏内时间确定，后台加载线程每帧至少有一个步长的墙钟可用； | DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
                // 机器满载时帧只会更慢、后台得到的墙钟只会更多，所以「消息后第 N 帧」截到的画面与负载无关
                // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
+        mtl_link_paced_ticks(0);
         static int pace = -1; static uint64_t step, last;
         if (pace < 0) { const char *e = getenv("DM_DETCLOCK_PACE"), *d = getenv("DM_DETCLOCK"); step = d ? strtoull(d, 0, 0) : 0; pace = e && atoi(e) && step; }
         if (pace) { if (last && now_ns() < last + step) sleep_until_ns(last + step); last = now_ns(); }
@@ -3269,7 +3418,7 @@ static void dump_frame(void) {
     if (g_frame % 300 == 0) { task_vm_info_data_t vi; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS) { unsigned long long mb = (unsigned long long)(vi.phys_footprint >> 20); void mtl_mem_stat(unsigned long long, unsigned long long); mtl_mem_stat(g_frame, mb);
             static long cap = -1; if (cap < 0) { const char *e = getenv("DM_MEM_CAP_GB"); cap = e ? atol(e) : DM_MEM_CAP_DEFAULT_GB; }
-            if (cap > 0 && mb > (unsigned long long)cap * 1024) { LOG("【红】内存看门狗：常驻 %llu MB 超过上限 %ld GB（帧 %llu），自行退出", mb, cap, (unsigned long long)g_frame); _exit(86); } } }
+            if (cap > 0 && mb > (unsigned long long)cap * 1024) { LOG("【红】内存看门狗：常驻 %llu MB 超过上限 %ld GB（帧 %llu），自行退出", mb, cap, (unsigned long long)g_frame); mng__fail(86, "exit-mem-watchdog", "the memory watchdog: footprint %llu MB over the %ld GB cap (frame %llu; DM_MEM_CAP_GB)", mb, cap, (unsigned long long)g_frame); } } }
     dm_guest_frame_tick();   // 确定性客体时钟（DM_DETCLOCK，宿主 hle_os.c）：每次出图推进固定步长；未开为空操作 | Deterministic guest clock (DM_DETCLOCK, host hle_os.c): each present advances a fixed step; a no-op when not enabled
 }
 // ---------- 计时埋点（逐帧行写进 DM_NVN_TSV：frame / @指标 / 值；每 300 帧汇总 p50 / p95 / 最大） ----------
@@ -3497,19 +3646,23 @@ static void sleep_until_ns(uint64_t dl) {   // 单调时钟上的绝对时刻 | 
 // Present is fixed at 60 Hz: the adaptive mechanism stepped down at frame 60 in 24/24 real-device logs and never came back up, so for this phase 60 fps is the hard floor.
 // DM_PRESENT_HZ=0 (uncapped frame rate) serves only as an explicit performance profiling switch: some of the game's UI logic counts frames (with the same save, uncapped gives
 // 4181 SaveIndicatorPanel entries and capped at 60 fps gives 0, which matches the ground truth), so uncapped is a semantically wrong way to run and must not be used as a criterion / cross-check / default. Unit tests set it directly with nvn_present_config
+#ifdef GAME_SPLR
+static int g_display_mode;
+#else
 static int g_hz = -1, g_display_mode;
+#endif
 static int g_cfg_scr = -1;   // the display rate present_cfg chose for (-1: set by nvn_present_config, kept)
 /* TOTK_UNCAPPED (Mac and iPhone, default on; =0 off): like vsync off in other games. The game no longer waits for the display: it is
    paced by our own clock at UNCAPPED_HZ, and the display link shows the newest finished frame at every refresh (older ones
-   are merged away, as when the game runs ahead). The Mac's ceiling is 144 by default (user 2026-10-22: 240 back to 120;
+   are merged away, as when the game runs ahead). The Mac's ceiling is 165 by default (user 2026-10-22: 240 back to 120;
    2026-10-28: 240, then 144, "上限改成 144", after #1192: TOTK 1.0.0 crashed on its title screen within two minutes
-   with the 240 ceiling, not with the uncapped clock off);
+   with the 240 ceiling, not with the uncapped clock off; 2026-12-02: "最高上限 现在改成 165");
    TOTK_UNCAPPED_HZ goes up to 240: the real-time frame step (game_patches*.c) follows the measured frame time at any
    rate, so the game keeps its speed above 120 fps and on displays above 120 Hz. No ceiling at all (no present period) halved Breath of the Wild 1.9.0 on the same save, 81-93 ->
    42-47 fps, also with a time-constraint declaration from the measured frame time; the cause is not known yet. */
 #define UNCAPPED_HZ 240           /* the highest TOTK_UNCAPPED_HZ takes */
-#define UNCAPPED_DEFAULT_HZ 144   /* the Mac's ceiling without TOTK_UNCAPPED_HZ */
-/* TOTK_UNCAPPED_HZ: the uncapped clock's ceiling, 30..240 (default 144 on the Mac), or "display" for the display's refresh
+#define UNCAPPED_DEFAULT_HZ 165   /* the Mac's ceiling without TOTK_UNCAPPED_HZ */
+/* TOTK_UNCAPPED_HZ: the uncapped clock's ceiling, 30..240 (default 165 on the Mac), or "display" for the display's refresh
    rate: the iPhone / iPad default (user 2026-10-17: at most 60 on the iPhone 14's 60 Hz screen, where frames above it are
    never shown and only heat the phone; since 2026-10-23 the phone holds 30, phone_holds_30). The game still does not wait for the display, so a scene slower than the ceiling
    is not held to 60 / 30 steps. */
@@ -3519,6 +3672,10 @@ static int uncapped_cap(int scr) {
     if (!e) e = "display";   // at most the screen's rate (60 on an iPhone 14); TOTK_PHONE_FPS=30 holds 30 (phone_holds_30)
 #endif
     int v = !e ? UNCAPPED_DEFAULT_HZ : !strcmp(e, "display") ? (scr > 0 ? scr : 60) : atoi(e);
+#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
+    /* Fixed 60 Hz gameplay. Interpolated frames do not call the task tree. */
+    if (v > 60) v = 60;
+#endif
     return v < 30 ? 30 : v > UNCAPPED_HZ ? UNCAPPED_HZ : v;
 }
 void nvn_present_config(int hz, int display_mode) { g_hz = g_paced_hz = hz; g_display_mode = display_mode; g_cfg_scr = -1; }
@@ -3534,6 +3691,10 @@ static void present_cfg(const win_t *o) {
     g_hz = g_paced_hz = e ? atoi(e) : (realtime && scr > 0 ? scr : 60);
     { const char *u = getenv("TOTK_UNCAPPED"), *f60 = getenv("TOTK_FPS60");   // the original 30-frame mode needs fixed pacing; MetalFX interpolation suspends it while on (uncapped_now)
       g_uncapped = !e && realtime && !(u && !strcmp(u, "0")) && !(f60 && !strcmp(f60, "0")); }
+#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
+    if (!g_uncapped && g_hz > 60) g_hz = 60;
+    if (scr > 0 && g_hz == 60) g_paced_hz = scr;
+#endif
     if (g_uncapped) { g_hz = uncapped_cap(scr); LOG("[nvn] 不限帧率（TOTK_UNCAPPED，默认开；=0 关）：不等显示器刷新，自己的时钟上限 %d 帧（TOTK_UNCAPPED_HZ）；显示器 %d Hz 每次刷新显示最新一帧%s", g_hz, scr,
                                        mfx_enabled() ? "（补帧开着时暂停：每两次刷新一帧）" : "（补帧打开时暂停，2 键）"); }
     if (!g_hz) LOG("[nvn] 【警告】DM_PRESENT_HZ=0：不限帧率，帧节奏非真机，界面逻辑可能偏离（仅供性能剖析，不能用于判据 / 对拍）");
@@ -3642,8 +3803,13 @@ void dm_nvn_probe_present_interval(void) {
         if (present_period(&w) != 1000000000ull / 60 || present_ticks(&w) != ticks60[r] || uncapped_now() || mfx_own_clock() != (rates[r] % 60 != 0))
             die("present interval probe: the 60 fps lock must pace exactly 60 fps");
         nvn_fps_lock_set(120);
+#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
+        if (present_period(&w) != 1000000000ull / 60 || present_ticks(&w) != ticks60[r])
+            die("present interval probe: the simulation must stay at 60 Hz with a 120 fps request");
+#else
         if (present_period(&w) != 1000000000ull / 120 || mfx_own_clock() != (rates[r] % 120 != 0))
             die("present interval probe: switching 60 to 120 must immediately use 1/120 seconds");
+#endif
         nvn_fps_lock_set(30);
         if (present_period(&w) != 1000000000ull / 30 || present_ticks(&w) != ticks30[r] || uncapped_now() || mfx_own_clock() != (rates[r] % 30 != 0))
             die("present interval probe: the 30 fps lock must pace as the 30 fps hold");
@@ -3663,6 +3829,16 @@ void dm_nvn_probe_present_interval(void) {
             die("present interval probe: uncapped interpolation must keep the pacing of the mode without interpolation");
         checked++;
     }
+#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
+    for (int interp = 0; interp <= 1; ++interp) {
+        win_t w = {.interval = 1};
+        g_hz = 60; g_paced_hz = 120; g_uncapped = 0;
+        mfx_set(interp ? MFX_60 : MFX_OFF); mfx_latch();
+        if (present_ticks(&w) != 2 || present_period(&w) != 1000000000ull / 60 || mfx_own_clock())
+            die("present interval probe: 60 Hz simulation on a 120 Hz display");
+        checked++;
+    }
+#endif
     mfx_set(saved_mfx); mfx_latch();
     g_hz = saved_hz; g_paced_hz = saved_paced; g_display_mode = saved_display; g_uncapped = saved_uncapped;
     atomic_store(&g_uncapped_interval, saved_flag);
@@ -3756,6 +3932,12 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
     trow(f, "@present_guest_ticks", o->interval);
     trow(f, "@present_effective_ticks", present_ticks(o));
+#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
+    if (g_tsv) {
+        extern unsigned runtime_splr_next_ticks(void);
+        trow(f, "@splr_next_ticks", runtime_splr_next_ticks());
+    }
+#endif
     if (nvn_real[0] || nvn_real[1]) {   // DM_NVN_PROF：录制期 = 除提交外全部已实现函数耗时；提交期 = QueueSubmitCommands | DM_NVN_PROF: record phase = time of all implemented functions except submit; submit phase = QueueSubmitCommands
         static unsigned isub = ~0u; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
         if (isub == ~0u) for (isub = 0; isub < NVN_NFUNC && strcmp(nvn_names[isub], "nvnQueueSubmitCommands"); isub++) {}
@@ -3911,7 +4093,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // 屏幕上相邻两帧的显示间隔（掉帧看这个） | display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
     // 实际呈现间隔（窗口模式）：滞后 8 次出图取（呈现回调已到），第 n 次与第 n−1 次之差；−1 = 被丢弃
     // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded
-    if (o->presents > 9) { uint64_t n = o->presents - 8; double a_ = mtl_presented_time(n), b_ = mtl_presented_time(n - 1);
+    { extern uint64_t mtl_present_skipped(void); const uint64_t skipped = mtl_present_skipped(), tickets = o->presents - skipped;   // presents left out take no ticket (nvn_mtl.m)
+    static uint64_t skipped_seen; const int left_out = skipped != skipped_seen; skipped_seen = skipped;   // this present was left out: its ticket did not move, so no row (swap-cs6: 45 rows repeated the last interval)
+    if (tickets > 9 && !left_out) { uint64_t n = tickets - 8; double a_ = mtl_presented_time(n), b_ = mtl_presented_time(n - 1);
         if (a_ < 0) trow(f - 8, "@presented_ms", -1); else if (a_ > 0 && b_ > 0) trow(f - 8, "@presented_ms", (a_ - b_) * 1e3);
         g_pres_iv[g_presn++ % TWIN] = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0);
         { double iv_ = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0); mtl_ub_present(iv_); }   // 同进程交替测量（DM_NVN_UB）按相统计上屏间隔；没开时只是一次原子读 | same-process alternating measurement (DM_NVN_UB) tallies on-screen present intervals per phase; when off it is just one atomic read
@@ -3926,7 +4110,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             if (q_tgt > 0) trow(f - 8, "@pq_target_ms", q_tgt * 1e3 - z);
             if (q_blit > 0) trow(f - 8, "@pq_blit_end_ms", q_blit * 1e3 - z);
             trow(f - 8, "@pq_merged", q_merged);
-        } }   // 上屏时刻（进程起点 ms；presentedTime 与 mach_absolute_time 同基） | on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
+        } } }   // (the last brace closes the tickets block) 上屏时刻（进程起点 ms；presentedTime 与 mach_absolute_time 同基） | on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
     if (f >= 8 && slow_on()) slow_emit(f - 8);
     PSTEP(PS_END); present_steps_report(f);
     prev_out = now_ns();

@@ -7,6 +7,8 @@
 #include "autoload.h"
 #include "runtime.h"
 #include "fs_host.h"
+#include "fs_path.h"
+#include "handle_close.h"   /* the closes of files and directories (PR #2564) */
 #include "game_version.h"
 #include <dirent.h>
 #include <errno.h>
@@ -24,7 +26,6 @@
 #define R_NOT_EMPTY 0x1002u
 #define R_TARGET_NOT_FOUND 0x7d402u
 #define R_INVALID_ARGUMENT 0x2ee202u
-#define R_INVALID_PATH 0x2ee602u
 #define R_OPEN_MODE 0x307402u
 #define R_APPEND_REQUIRED 0x2f5e02u
 #ifdef GAME_BOTW
@@ -34,7 +35,7 @@
 #else
 #define TOTK_APPLICATION_ID 0x0100f2c0115b6000ULL
 #endif
-enum { M_FREE, M_SAVE, M_TEMP, M_CACHE };
+enum { M_FREE, M_SAVE, M_TEMP, M_CACHE, M_SD };
 enum { OPEN_READ = 1, OPEN_WRITE = 2, OPEN_APPEND = 4 };
 #define FILE_BASE 0x200000000ULL
 #define DIR_BASE 0x300000000ULL
@@ -46,6 +47,9 @@ typedef struct { int fd, mode, save; } File;   /* save: on a save-data mount (co
 typedef struct { DIR *dir; char path[1024]; int mode; } Dir;
 static Mount mounts[16];
 static File files[NFILES];
+/* Whether each file slot is open, and what each file and directory slot last held (handle_close.h): a host file can
+   have descriptor 0, so a free file slot is not "fd 0". */
+static HandleNote file_notes[NFILES], dir_notes[NDIRS];
 static Dir dirs[NDIRS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char profile[1024], save_root[1024], device_save_root[1024];
@@ -135,26 +139,19 @@ static unsigned mount_add(const char *name, int kind, const char *root) {
     fprintf(stderr, "[totk] fs mount %s: -> %s\n", name, root);
     return 0;
 }
-static int component_ok(const char *c, size_t n) { return n && !(n == 1 && c[0] == '.') && !(n == 2 && c[0] == '.' && c[1] == '.'); }
-/* "name:/a/b" -> host path; 0 on success; *kind = the mount's kind (M_SAVE ...) when kind is given */
+void runtime_fs_log(const char *what, const char *path);   /* romfs.c: TOTK_FS_LOG */
+/* "name:/a/b" -> host path (fs_path.h); 0 on success; *kind = the mount's kind (M_SAVE ...) when kind is given */
 static unsigned host_path_kind(const char *path, char *out, size_t cap, int *kind) {
-    if (!path) return R_INVALID_PATH;
-    const char *colon = strchr(path, ':');
-    if (!colon || colon[1] != '/') return R_INVALID_PATH;
-    size_t n = (size_t)(colon - path);
+    size_t n = 0; unsigned r = fs_path_mount(path, &n); if (r) return r;
     pthread_mutex_lock(&lock);
     const Mount *m = NULL;
     for (int i = 0; i < 16; i++) if (mounts[i].kind && strlen(mounts[i].name) == n && !strncmp(mounts[i].name, path, n)) m = &mounts[i];
     char root[1024]; if (m) strcpy(root, m->root);
     int k = m ? m->kind : M_FREE;
     pthread_mutex_unlock(&lock);
-    if (!m) return R_PATH_NOT_FOUND;
+    if (!m) { runtime_fs_log("unmounted", path); return R_PATH_NOT_FOUND; }   /* TOTK_FS_LOG: a path on no mount */
     if (kind) *kind = k;
-    const char *rest = colon + 1;
-    for (const char *q = rest + 1; *q;) { const char *e = strchr(q, '/'); size_t len = e ? (size_t)(e - q) : strlen(q); if (!e && !len) break; if (!component_ok(q, len) || memchr(q, '\\', len)) return R_INVALID_PATH; q = e ? e + 1 : q + len; }
-    if (snprintf(out, cap, "%s%s", root, rest) >= (int)cap) return R_INVALID_PATH;
-    size_t L = strlen(out); while (L > strlen(root) && out[L - 1] == '/') out[--L] = 0;
-    return 0;
+    return fs_path_in_folder(root, path + n + 1, out, cap);
 }
 static unsigned host_path(const char *path, char *out, size_t cap) { return host_path_kind(path, out, cap, NULL); }
 /* A change to save data through a path (create, delete, rename, directories): marks the save as in progress. */
@@ -240,6 +237,15 @@ static unsigned create_cache(int index, int64_t size, int64_t journal) {
     return 0;
 }
 static unsigned delete_cache(int index) { ready(); char p[1100]; cache_dir(index, p, sizeof p); return remove_tree(p) ? R_TARGET_NOT_FOUND : 0; }
+/* nn::fs::MountSdCard (2026-12-04): the SD card is the data folder's sdmc (beside profile/), as emulators keep it; a code
+   mod reads its files there (Fast Travel: sdmc/fast-travel/pictures). Made on the first mount; read and write. */
+static unsigned mount_sdcard(const char *name) {
+    ready(); char p[1100];
+    const char *slash = strrchr(profile, '/');
+    if (slash) snprintf(p, sizeof p, "%.*s/sdmc", (int)(slash - profile), profile); else snprintf(p, sizeof p, "sdmc");
+    make_dir_tree(p);
+    return mount_add(name, M_SD, p);
+}
 static unsigned mount_cache(const char *name, int index) {
     ready(); char p[1100]; cache_dir(index, p, sizeof p); struct stat st;
     if (stat(p, &st) || !S_ISDIR(st.st_mode)) return R_TARGET_NOT_FOUND;
@@ -281,7 +287,7 @@ static unsigned commit(const char *name) {
     for (int i = 0; i < 16; i++) if (mounts[i].kind && !strcmp(mounts[i].name, name)) { found = 1; save = mounts[i].kind == M_SAVE; }
     pthread_mutex_unlock(&lock);
     if (!found) return R_PATH_NOT_FOUND;
-    for (int i = 0; i < NFILES; i++) { pthread_mutex_lock(&lock); int fd = files[i].fd; pthread_mutex_unlock(&lock); if (fd > 0) fcntl(fd, F_FULLFSYNC); }
+    for (int i = 0; i < NFILES; i++) { pthread_mutex_lock(&lock); int fd = file_notes[i].open ? files[i].fd : -1; pthread_mutex_unlock(&lock); if (fd >= 0) fcntl(fd, F_FULLFSYNC); }
     if (save && !(getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE")) == 23)) atomic_store(&save_dirty, 0);   /* 23: probe-save's negative control */
     if (save && !use_dm_save) runtime_cloud_save_changed();   /* a complete save: copied to the sync folder shortly */
     return 0;
@@ -290,8 +296,8 @@ static unsigned commit(const char *name) {
 /* ---------- files ---------- */
 static File *file_of(uint64_t h, int *fd, int *mode) {
     if (h < FILE_BASE || h >= FILE_BASE + NFILES) return NULL;
-    pthread_mutex_lock(&lock); File *f = &files[h - FILE_BASE]; int v = f->fd; if (fd) *fd = f->fd; if (mode) *mode = f->mode; pthread_mutex_unlock(&lock);
-    return v > 0 ? f : NULL;
+    pthread_mutex_lock(&lock); File *f = &files[h - FILE_BASE]; int v = file_notes[h - FILE_BASE].open; if (fd) *fd = f->fd; if (mode) *mode = f->mode; pthread_mutex_unlock(&lock);
+    return v ? f : NULL;
 }
 void runtime_fs_log(const char *what, const char *path);
 static unsigned open_file(uint64_t *out, const char *path, int mode) {
@@ -305,8 +311,8 @@ static unsigned open_file(uint64_t *out, const char *path, int mode) {
     if (fd < 0) return errno_result();
     runtime_autoload_save_file_opened(path);   /* TOTK_AUTOLOAD: a slot's caption.sav starts the presses, its progress.sav ends them */
     pthread_mutex_lock(&lock);
-    for (int i = 0; i < NFILES; i++) if (files[i].fd <= 0) {
-        files[i] = (File){fd, mode, save_writer}; *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
+    for (int i = 0; i < NFILES; i++) if (!file_notes[i].open) {
+        files[i] = (File){fd, mode, save_writer}; handle_note_open(&file_notes[i], path); *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
         if (save_writer) { atomic_fetch_add(&save_writers, 1); save_touched(); }
         return 0;
     }
@@ -355,8 +361,13 @@ static unsigned set_file_size(uint64_t h, int64_t size) {
 static unsigned flush_file(uint64_t h) { FS_AWAY; int fd; if (!file_of(h, &fd, NULL)) return R_INVALID_ARGUMENT; fcntl(fd, F_FULLFSYNC); return 0; }
 static void close_file(uint64_t h) {
     if (runtime_romfs_handle(h)) { runtime_romfs_close(h); return; } BOTW_AOC_CLOSE(h)
-    if (!file_of(h, NULL, NULL)) runtime_fail("close invalid file handle");
-    pthread_mutex_lock(&lock); int fd = files[h - FILE_BASE].fd, save = files[h - FILE_BASE].save; files[h - FILE_BASE].fd = 0; pthread_mutex_unlock(&lock);
+    if (h < FILE_BASE || h >= FILE_BASE + NFILES) handle_close_fail("close invalid file handle", h, NULL, 0);
+    pthread_mutex_lock(&lock);   /* the check and the release under one lock (PR #2564) */
+    HandleNote *note = &file_notes[h - FILE_BASE];
+    if (!note->open) { HandleNote was = *note; pthread_mutex_unlock(&lock); handle_close_fail("close invalid file handle", h, was.held, was.closer); }
+    int fd = files[h - FILE_BASE].fd, save = files[h - FILE_BASE].save;
+    files[h - FILE_BASE].fd = -1; handle_note_close(note);
+    pthread_mutex_unlock(&lock);
     close(fd);
     if (save) { save_touched(); atomic_fetch_sub(&save_writers, 1); }
 }
@@ -388,7 +399,7 @@ static unsigned open_directory(uint64_t *out, const char *path, int mode) {
     char p[1100]; unsigned r = host_path(path, p, sizeof p); if (r) return r; if (!out || mode < 1 || mode > 3) return R_INVALID_ARGUMENT;
     DIR *d = opendir(p); if (!d) return errno_result();
     pthread_mutex_lock(&lock);
-    for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir) { dirs[i].dir = d; dirs[i].mode = mode; strcpy(dirs[i].path, p); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0; }
+    for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir) { dirs[i].dir = d; dirs[i].mode = mode; strcpy(dirs[i].path, p); handle_note_open(&dir_notes[i], path); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0; }
     pthread_mutex_unlock(&lock); runtime_fail("host directory handle table full");
 }
 static unsigned read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, int64_t max) {
@@ -406,8 +417,10 @@ static unsigned read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, 
 }
 static void close_directory(uint64_t h) {
     if(runtime_romfs_directory_handle(h)){runtime_romfs_directory_close(h);return;}
-    if (h < DIR_BASE || h >= DIR_BASE + NDIRS || !dirs[h - DIR_BASE].dir) runtime_fail("close invalid directory handle");
-    pthread_mutex_lock(&lock); closedir(dirs[h - DIR_BASE].dir); dirs[h - DIR_BASE].dir = NULL; pthread_mutex_unlock(&lock);
+    if (h < DIR_BASE || h >= DIR_BASE + NDIRS) handle_close_fail("close invalid directory handle", h, NULL, 0);
+    pthread_mutex_lock(&lock); Dir *d = &dirs[h - DIR_BASE]; HandleNote *note = &dir_notes[h - DIR_BASE];   /* one lock (PR #2564) */
+    if (!d->dir) { HandleNote was = *note; pthread_mutex_unlock(&lock); handle_close_fail("close invalid directory handle", h, was.held, was.closer); }
+    closedir(d->dir); d->dir = NULL; handle_note_close(note); pthread_mutex_unlock(&lock);
 }
 /* The fs priority only orders I/O inside the system fs process; host I/O is unordered. */
 static void set_priority(int priority) { (void)priority; }
@@ -470,7 +483,7 @@ void *runtime_fs_host_override(const char *name) {
         {"_ZN2nn2fs12SetAllocatorEPFPvmEPFvS1_mE", fs_allocator},
         {"_ZN2nn2fs25GetCurrentThreadFsContextEv", get_fs_context}, {"_ZN2nn2fs25SetCurrentThreadFsContextEPKNS0_9FsContextE", set_fs_context},
         {"_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", own_save_exists}, {"_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", ensure_save},
-        {"_ZN2nn2fs21MountTemporaryStorageEPKc", mount_temp}, {"_ZN2nn2fs7UnmountEPKc", unmount}, {"_ZN2nn2fs6CommitEPKc", commit},
+        {"_ZN2nn2fs21MountTemporaryStorageEPKc", mount_temp}, {"_ZN2nn2fs11MountSdCardEPKc", mount_sdcard}, {"_ZN2nn2fs7UnmountEPKc", unmount}, {"_ZN2nn2fs6CommitEPKc", commit},
 #ifdef GAME_BOTW
         {"_ZN2nn2fs14CommitSaveDataEPKc", commit},   /* SDK 7 (Breath of the Wild 1.6.0) */
 #endif

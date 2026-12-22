@@ -12,6 +12,7 @@
    pointer (+8), logic-update count (+16), accumulated logic seconds (+24),
    latest input/logic ratios (+32/+36). The latter fields support live checks.
    framestep <ms> pins seconds for diagnostics; framestep 0 restores real time. */
+#include "physics_steps.h"
 static _Atomic uint32_t *oot_step_pin;
 void runtime_frame_step_pin(double ms) {
     if (!oot_step_pin) return;
@@ -91,10 +92,12 @@ static void patch_oot_timestep(Module *m) {
         fprintf(stderr, "[oot] time step capped at %.3f ms a frame%s\n", cap * 1000.0, mx && *mx ? " (OOT_REALTIME_MAX_MS)" : "");
     }
     uint64_t page = (m->file_size + 0x3fff) & ~0x3fffULL;
-    uint64_t stub = (m->text_end + 15) & ~15ULL;
+    uint64_t stub = oot_pad_begin(m);   /* oot_stub_area.h: the gap before the patch area on the Mac */
     uint64_t water_stub = stub + 384;   /* after resolution veneers (+372) and before OOT_VR_CALL_STUB (+512) */
-    uint64_t rx_end = (m->text_end + 0x3fff) & ~0x3fffULL;
-    if (m->text_end != 0x3c461d0 || m->file_size < 0x4e94b28 ||
+    uint64_t rx_end = oot_pad_end(m);
+    /* main's text may end later than retail's 0x3c461d0 when a code mod uses the padding (games/oot/build.py --mod): the
+       sites' own words below say whether this is update 131072 */
+    if (m->text_end < 0x3c461d0 || m->file_size < 0x4e94b28 ||
         page + 0x4000 > m->size || stub + sizeof input + sizeof logic > rx_end ||
         water_stub + sizeof water > rx_end ||
         memcmp(m->base + 0x3b4eadc, input_context, sizeof input_context) ||
@@ -127,4 +130,27 @@ static void patch_oot_timestep(Module *m) {
     memcpy(m->base + 0x4760c, &water_jump, sizeof water_jump);
     oot_step_pin = (_Atomic uint32_t *)(void *)(m->base + page);
     fprintf(stderr, "[oot] native VFR uses framework elapsed ticks (31250000 Hz); input, logic and water substeps; state main+0x%llx\n", (unsigned long long)page);
+}
+/* At least one physics step a frame (physics_steps.h): the count is made at main+0x38aebf4 and, by the same code, at
+   main+0x38afd20, from the ratio the veneers above give. Mac only, as they are. Its veneer sits after the water's.
+   OOT_PHYSICS_STEPS=0 leaves the game as shipped. */
+static void patch_oot_physics_steps(Module *m) {
+    if (getenv("TOTK_EXPORT_IOS")) return;
+    const char *e = getenv("OOT_PHYSICS_STEPS");
+    if (e && !strcmp(e, "0")) return;
+    /* fmadd s0, s0, s1, s2: count * ratio + 0.001; fcvtzs w1, s0; str w1, [x0, #0x2c8]; ldr x8, [x8, #0x88]; blr x8 */
+    static const uint32_t original[5] = { 0x1f010800, 0x1e380001, 0xb902c801, 0xf9404508, 0xd63f0100 };
+    static const uint64_t sites[2] = { 0x38aebf4, 0x38afd20 };
+    const uint64_t stub = oot_pad_begin(m) + 416;   /* the water's veneer ends here; the VR hooks start at +512 */
+    if (m->text_end < 0x3c461d0 || stub + sizeof physics_steps_code > oot_pad_end(m)) runtime_fail("OOT physics-step veneer layout");
+    for (unsigned i = 0; i < 2; i++)
+        if (memcmp(m->base + sites[i] - 4, original, sizeof original)) runtime_fail("OOT physics-step sites differ from verified update 131072");
+    for (unsigned k = 0; k < sizeof physics_steps_code; k++)
+        if (m->base[stub + k]) runtime_fail("OOT physics-step veneer space already in use");
+    memcpy(m->base + stub, physics_steps_code, sizeof physics_steps_code);
+    for (unsigned i = 0; i < 2; i++) {
+        const uint32_t call = oot_step_branch(sites[i], stub) | PHYSICS_STEPS_BL;
+        memcpy(m->base + sites[i], &call, sizeof call);
+    }
+    fprintf(stderr, "[oot] at least one physics step a frame at 2 sites, veneer main+0x%llx\n", (unsigned long long)stub);
 }

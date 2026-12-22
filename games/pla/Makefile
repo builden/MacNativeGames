@@ -10,6 +10,7 @@
 
 # opus and libvpx come from the repository's tools/deps: made once per Mac from pinned sources (no Homebrew).
 # make runs here (games/<game>); set a *_PREFIX to use another build.
+GAME_DEFINE := -DGAME_PLA=1   # the game's identity macro on every compile (tests/test_game_define.py)
 OPUS_PREFIX ?= $(or $(shell python3 ../../tools/deps prefix opus),$(error tools/deps could not make opus))
 VPX_PREFIX ?= $(or $(shell python3 ../../tools/deps prefix libvpx),$(error tools/deps could not make libvpx))
 
@@ -47,10 +48,10 @@ $(GENERATED):
 
 $(OUT)/obj/%.o: % $(GFX_HEADERS) Makefile | check-paths
 	@mkdir -p "$(dir $@)"
-	xcrun clang $(MACOS_MIN) $(NATIVE_OPT) -g -Wall -Wextra $(GFX_FLAGS) -c "$<" -o "$@"
+	xcrun clang $(GAME_DEFINE) $(MACOS_MIN) $(NATIVE_OPT) -g -Wall -Wextra $(GFX_FLAGS) -c "$<" -o "$@"
 
 $(OUT)/pla-native: $(RUNTIME_SRC) $(RUNTIME_HEADERS) $(GENERATED) $(GFX_OBJECTS) runtime/game_info.plist Makefile
-	xcrun clang $(MACOS_MIN) -std=c11 $(NATIVE_OPT) $(GAME_INFO) -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+	xcrun clang $(GAME_DEFINE) $(MACOS_MIN) -std=c11 $(NATIVE_OPT) $(GAME_INFO) -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
 	  -DSCENECAP_HOOKS=$(SCENECAP) \
 	  -Ithird_party/d2r_gfx/gfx/nvn/include -I$(OUT) -I$(OPUS_PREFIX)/include/opus -I$(VPX_PREFIX)/include \
 	  $(RUNTIME_SRC) $(GFX_OBJECTS) $(OPUS_PREFIX)/lib/libopus.a $(VPX_PREFIX)/lib/libvpx.a \
@@ -110,10 +111,11 @@ mods:
 # folder, which it names in Info.plist (PLAWorkFolder): nothing large is copied. Its icon comes from the game's own
 # control data (GAME=<card image> KEYS=<prod.keys>), or the app goes without one.
 APP ?= $(abspath $(WORK)/..)/Pokemon Legends Arceus.app
+SIGN ?= 1
 GAME ?=
 KEYS ?=
 $(OUT)/launcher: app/launcher.m Makefile | check-paths
-	xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror -fobjc-arc app/launcher.m $(MACOS_MIN) -framework Cocoa -o "$@"
+	xcrun clang $(GAME_DEFINE) -std=gnu11 -O2 -Wall -Wextra -Werror -fobjc-arc app/launcher.m $(MACOS_MIN) -framework Cocoa -o "$@"
 $(OUT)/AppIcon.icns: | check-paths
 	@if [ -n "$(GAME)" ] && [ -n "$(KEYS)" ]; then cd scripts && "$(PY)" extract_app_icon.py "$(GAME)" --keys "$(KEYS)" --title 01001f5010dfa000 --output "$(abspath $@)"; \
 	 else echo "no GAME= / KEYS=: the app gets no icon"; fi
@@ -152,8 +154,11 @@ app: check-new-app runtime shader-tools $(OUT)/launcher $(OUT)/AppIcon.icns
 	  '</dict></plist>' > "$(APP)/Contents/Info.plist"
 	# Two passes: the seal of a 12 GB Resources tree can still be open when the first pass returns (Spotlight/Finder
 	# touch the new bundle), and codesign -v then reports "signature indicates resources must be present".
-	codesign --force $(if $(PLA_DEV),,--deep) --sign - "$(APP)"   # a portable bundle seals the game data too, so it needs --deep
-	codesign --force $(if $(PLA_DEV),,--deep) --sign - "$(APP)"
+	# The bundle ID as the designated requirement (build_app.sign_app). SIGN=0 (build.py, MNG Launcher's build) leaves the
+	# signing to the caller, which adds its own Info.plist keys first.
+	if [ "$(SIGN)" != 0 ]; then \
+	  codesign --force $(if $(PLA_DEV),,--deep) --sign - -r='designated => identifier "org.macnativegames.pla"' "$(APP)" && \
+	  codesign --force $(if $(PLA_DEV),,--deep) --sign - -r='designated => identifier "org.macnativegames.pla"' "$(APP)"; fi   # a portable bundle seals the game data too, so it needs --deep
 	@echo "built $(APP) (self-contained: game data inside Contents/Resources/Work; PLA_DEV=1 builds the development bundle that reads $(abspath $(WORK)))"
 
 clean:

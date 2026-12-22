@@ -13,6 +13,8 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
+from game_build import game_text  # noqa: E402  a game's file as the game compiles it (unification)
 # The shader inbox (its own project, beside this one; tests/test_shot_share.py): the 截图分享 page's pictures.
 INBOX = Path(os.environ.get('SHADER_INBOX_DIR') or ROOT.parent / 'MacNativeGamesWeb/shader-inbox')
 HAS_INBOX = bool(shutil.which('node')) and (INBOX / 'node_modules/@electric-sql/pglite').is_dir()
@@ -82,7 +84,7 @@ class OnePanel(unittest.TestCase):
     def test_odyssey_has_the_zelda_pages_but_vr(self):
         """User, Effects, 排行榜 and 截图分享 too (2026-11-17, their modules shared in shared/runtime); VR and the 1.4.3
         anti-aliasing quality rows stay the Zelda games' own."""
-        game = (ROOT / 'games/odyssey/runtime/settings_game.h').read_text()
+        game = game_text(ROOT / 'games/odyssey/runtime/settings_game.h')   # as Odyssey compiles it (unification)
         self.assertEqual(sorted(re.findall(r'#define (SETTINGS_HAS_\w+) 1', game)),
                          ['SETTINGS_HAS_BOARD', 'SETTINGS_HAS_EFFECTS', 'SETTINGS_HAS_SHOTS', 'SETTINGS_HAS_USERS'])
         self.assertIn('static void settings_effects_reset(void)', game)   # the panel's Reset to defaults calls the game's own
@@ -118,6 +120,34 @@ class SettingsPanel(unittest.TestCase):
                 result = subprocess.run([str(executable), 'vr-rows'], capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('pass: supported VR settings rows', result.stdout)
+
+    @unittest.skipUnless(HAS_INBOX, 'needs node and the shader inbox (SHADER_INBOX_DIR) with npm install')
+    def test_blueprints_page_shares(self):
+        """The 蓝图 page (Tears of the Kingdom 1.4.3) against the inbox's test/local-server.js: the history listed, one entry
+        shared with its picture, its mark read back, a changed save refused, taken back. BLUEPRINTS_TEST_PNG=<path.png>
+        keeps a picture of the page."""
+        compiler = shutil.which('clang')
+        if not compiler:
+            self.skipTest('clang is required')
+        gfx = ROOT / 'games/totk/third_party/d2r_gfx/gfx/nvn'
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / 'settings-panel-blueprints'
+            build = subprocess.run([compiler, '-std=c11', '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+                                    '-I' + str(gfx / 'include'), '-Wl,-undefined,dynamic_lookup', '-Wl,-dead_strip',
+                                    str(ROOT / 'tests/settings_panel_probe.m'), str(ROOT / 'games/totk/runtime/input_prompts.m'),
+                                    '-framework', 'CoreText', '-framework', 'CoreGraphics', str(ROOT / 'tests/settings_output_fixture.c'),
+                                    *[str(gfx / f) for f in ('totk_mfx.m', 'totk_mfx_up.m', 'totk_taa.m', 'fps_overlay.c')],
+                                    '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'MetalFX', '-framework', 'QuartzCore',
+                                    '-framework', 'CoreVideo', '-framework', 'ImageIO', '-DTOTK_GAME_V143=1', '-o', str(executable)],
+                                   capture_output=True, text=True, timeout=120)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            with LocalInbox() as inbox:
+                settings = Path(directory) / 'saved'
+                settings.mkdir()
+                env = dict(os.environ, TOTK_UI_LANG='en', SETTINGS_TEST_DIR=str(settings), BLUEPRINTS_TEST_URL=inbox.base + '/v1/shots')
+                run = subprocess.run([str(executable), 'blueprints'], env=env, capture_output=True, text=True, timeout=120)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr[-3000:])
+                self.assertIn('pass: blueprints page with the server', run.stdout)
 
     @unittest.skipUnless(HAS_INBOX, 'needs node and the shader inbox (SHADER_INBOX_DIR) with npm install')
     def test_screenshots_page_with_pictures(self):

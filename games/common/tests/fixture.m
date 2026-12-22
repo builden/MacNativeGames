@@ -17,6 +17,8 @@ void runtime_fs_log(const char *what, const char *path) { (void)what; (void)path
 void hle_bind_system_event(void *event, int autoclear) { (void)event; (void)autoclear; }
 void hle_signal_system_event(void *event) { (void)event; }
 int runtime_romfs_owns(const char *path) { (void)path; return 0; }
+int runtime_romfs_unmount(const char *name) { (void)name; return 0; }
+uint8_t *runtime_module_base(const char *name) { (void)name; return NULL; }
 int runtime_romfs_handle(uint64_t h) { (void)h; return 0; }
 unsigned runtime_romfs_open(uint64_t *out, const char *path, int mode) { (void)out; (void)path; (void)mode; return 1; }
 unsigned runtime_romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size) { (void)out; (void)h; (void)offset; (void)buffer; (void)size; return 1; }

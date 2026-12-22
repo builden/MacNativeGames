@@ -6,7 +6,7 @@ emulator. System services are answered by a small native host, and the Switch's 
 with the game's GPU shaders translated to Metal.
 
 **No game content is in this repository, and none will ever be.** You need a legal dump of your own cartridge or
-download, and keys from your own Switch. We do not help anyone obtain keys or game files.
+download, and your own keys file. We do not help anyone obtain keys or game files.
 
 What changed and how each change was measured: [CHANGELOG.md](CHANGELOG.md).
 
@@ -71,8 +71,8 @@ Odyssey because its game logic advances once per frame.
   game NSP and the update NSP (`--update`, joined into one NSP first). Other versions are rejected by hash. 1.3.0 and
   1.4.1 have the same executables, and the base game merged with either update gives the same game data byte for byte
   (see "Version naming" below).
-- `prod.keys` dumped from your own Switch.
-- Your Switch's **firmware** files (its NCA folder), dumped from your own Switch: the system fonts come from there.
+- your own keys file.
+- Your Switch's **firmware** files (its NCA folder): the system fonts come from there.
   Some game cards carry them in their system-update partition, but not all (the tested 1.3.0 card doesn't).
 - Python 3 with `capstone`, `cryptography` and `lz4`; opus and libvpx come with the build (pinned sources, made once per Mac by `tools/deps`; no Homebrew).
 - About 12 GB of free disk space.
@@ -86,14 +86,14 @@ From `games/odyssey/`:
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install capstone cryptography lz4
-.venv/bin/python scripts/build_odyssey.py --game YOUR_GAME.xci --keys prod.keys --firmware YOUR_FIRMWARE_FOLDER
+.venv/bin/python scripts/build_odyssey.py --game YOUR_GAME.xci --keys my-keys --firmware YOUR_FIRMWARE_FOLDER
 open Odyssey_build/Odyssey.app
 ```
 
 With a base game NSP and a separate update NSP:
 
 ```bash
-.venv/bin/python scripts/build_odyssey.py --game YOUR_BASE.nsp --update YOUR_UPDATE.nsp --keys prod.keys --firmware YOUR_FIRMWARE_FOLDER
+.venv/bin/python scripts/build_odyssey.py --game YOUR_BASE.nsp --update YOUR_UPDATE.nsp --keys my-keys --firmware YOUR_FIRMWARE_FOLDER
 ```
 
 The script runs eight steps (nine with `--update`) and stops with a clear message if something is missing:
@@ -139,7 +139,7 @@ the Mac's Metal cache is cold), `ODYSSEY_WARM_BEFORE_PLAY=0` restores the earlie
 ### With MNG Launcher
 
 MNG Launcher builds and updates the game too: drop the game (a combined XCI or NSP, or the base NSP and the update
-NSP), your `prod.keys` and a firmware or shared-fonts folder on its Super Mario Odyssey card. It runs `build.py` in this
+NSP), your keys file and a firmware or shared-fonts folder on its Super Mario Odyssey card. It runs `build.py` in this
 folder, which gives `scripts/build_odyssey.py` a Python of the work folder's, writes the app where the Launcher chose
 (`ODYSSEY_APP`) and records the work folder in it. The Launcher's update needs no game files: the loader tables are
 checked against the pinned hashes again, the runtime compiled again and the app packaged again (`build.py` `update`).
@@ -266,7 +266,7 @@ Upstream MacNativeGames is 359 commits ahead of our `43f53b4` checkout (`origin/
 - `373725b` and `f08266c` replay lookup caches.
 - `dab728a` kernel synchronisation fixes in `runtime/threads.c`.
 
-The new Metal compile flag `shouldMaximizeConcurrentCompilation` is also set (`DM_MAX_CONCURRENT_COMPILE=0` turns it off). The renderer objects compile. `tests/system_event_bind/probe.c` passes all three parts against the new `threads.c` and fails against the old one. Four bounded 90 s GPU runs resumed a copy of the Cap Kingdom save and alternated prefetch off and on; all exited 0 and reached the same in-game scene. In run order (off/on/off/on), long frames after 45 s were 26/40/10/4, worst 644/174/104/87 ms, with no in-game compile stalls after the first run. Warming across runs dominates, so prefetch's own effect is not established. The startup critical-pipeline wait swung between 0.2 and 38.9 s with Metal cache state (`boot-ab-prefetch-*.log`). The upstream **pipeline binary archive** was then ported and is on by default (`TOTK_PIPELINE_ARCHIVE=0` turns it off). Five bounded runs cut startup warm-up from 4.4 s (off) to 1.6 s (149 archived pipelines). After a rebuild, though, the first runs can spend more than 90 s compiling shader libraries from source before the first frame. Removing that needs precompiled `.metallib` files and the Metal Toolchain, whose download is still pending. [`PLAYBOOK.md`](PLAYBOOK.md) collects outside techniques for later problems, with sources: emulator bug history for SMO, 1.3.0 mod offsets, test and replay tools, the save format, GPU fault reporting, pacing, audio, input and packaging. [`TECHNIQUES.md`](TECHNIQUES.md) lists each backport with its upstream measurement, the upstream work still to port (pipeline binary archive first), and external techniques with sources.
+The new Metal compile flag `shouldMaximizeConcurrentCompilation` is also set (`DM_MAX_CONCURRENT_COMPILE=0` turns it off). The renderer objects compile. `tests/system_event_bind.c` (of the repository) passes all three parts against the new `threads.c` and fails against the old one. Four bounded 90 s GPU runs resumed a copy of the Cap Kingdom save and alternated prefetch off and on; all exited 0 and reached the same in-game scene. In run order (off/on/off/on), long frames after 45 s were 26/40/10/4, worst 644/174/104/87 ms, with no in-game compile stalls after the first run. Warming across runs dominates, so prefetch's own effect is not established. The startup critical-pipeline wait swung between 0.2 and 38.9 s with Metal cache state (`boot-ab-prefetch-*.log`). The upstream **pipeline binary archive** was then ported and is on by default (`TOTK_PIPELINE_ARCHIVE=0` turns it off). Five bounded runs cut startup warm-up from 4.4 s (off) to 1.6 s (149 archived pipelines). After a rebuild, though, the first runs can spend more than 90 s compiling shader libraries from source before the first frame. Removing that needs precompiled `.metallib` files and the Metal Toolchain, whose download is still pending. [`PLAYBOOK.md`](PLAYBOOK.md) collects outside techniques for later problems, with sources: emulator bug history for SMO, 1.3.0 mod offsets, test and replay tools, the save format, GPU fault reporting, pacing, audio, input and packaging. [`TECHNIQUES.md`](TECHNIQUES.md) lists each backport with its upstream measurement, the upstream work still to port (pipeline binary archive first), and external techniques with sources.
 
 ### Version naming: 1.3.0 and 1.4.1 share their executables and their merged data
 
@@ -312,7 +312,7 @@ What this means:
 Use a Python environment with `cryptography` installed:
 
 ```sh
-python3 games/odyssey/scripts/inspect_input.py /path/to/odyssey.xci --keys /path/to/prod.keys
+python3 games/odyssey/scripts/inspect_input.py /path/to/odyssey.xci --keys /path/to/my-keys
 ```
 
 The base title ID is `0100000000010000`; the update title ID is `0100000000010800`. The local XCI contains both base and update Program NCAs. Both ExeFS sections were extracted and their FS headers, hash tables and every data block were verified. The update files are `main` (9,894,790 bytes), `main.npdm` (1,508), `rtld` (7,435), `sdk` (5,310,646) and `subsdk0` (3,557,941). Update main NSO build ID begins `b424be150a8e7d78701cbe7a439d9ebf`. `scripts/inspect_version.py` verified the two Control RomFS images' FS headers and all six IVFC levels and read their NACP display versions: base **1.0.0**, update **1.3.0**. The report is in ignored `Odyssey_build/analysis/versions.json`.
@@ -374,7 +374,7 @@ Early startup checks used `TOTK_VERIFY_STARTUP=1` and GPU submission off. Later 
 
 ### Continuation commands
 
-From `games/odyssey/`, regenerate loader tables with `.venv/bin/python scripts/prepare_runtime.py`, build the headless target with `make Odyssey_build/build/odyssey-headless`, then run `cd Odyssey_build && ./build/odyssey-headless rewritten/local probe`. To repeat the bounded startup, run `TOTK_VERIFY_STARTUP=1 TOTK_HEADLESS=1 ./build/odyssey-headless rewritten/local boot` from `Odyssey_build/`. Native execution needs executable-memory access outside the tool sandbox. `Odyssey_build/probe.log` and `Odyssey_build/boot.log` hold the latest output. The build's generated headers, extracted modules, rewrites, RomFS, and local tools are ignored by Git. The symlinks `Odyssey_build/rewritten/local` and `Odyssey_build/extracted/local/exefs` route the generic table generator to local output. To regenerate RomFS from the user's local XCI and key file, run `scripts/merge_romfs.py GAME.xci --keys prod.keys --output Odyssey_build/extracted/local/romfs` in the Odyssey Python environment; the output folder must not already exist.
+From `games/odyssey/`, regenerate loader tables with `.venv/bin/python scripts/prepare_runtime.py`, build the headless target with `make Odyssey_build/build/odyssey-headless`, then run `cd Odyssey_build && ./build/odyssey-headless rewritten/local probe`. To repeat the bounded startup, run `TOTK_VERIFY_STARTUP=1 TOTK_HEADLESS=1 ./build/odyssey-headless rewritten/local boot` from `Odyssey_build/`. Native execution needs executable-memory access outside the tool sandbox. `Odyssey_build/probe.log` and `Odyssey_build/boot.log` hold the latest output. The build's generated headers, extracted modules, rewrites, RomFS, and local tools are ignored by Git. The symlinks `Odyssey_build/rewritten/local` and `Odyssey_build/extracted/local/exefs` route the generic table generator to local output. To regenerate RomFS from the user's local XCI and key file, run `scripts/merge_romfs.py GAME.xci --keys my-keys --output Odyssey_build/extracted/local/romfs` in the Odyssey Python environment; the output folder must not already exist.
 
 The pinned SPIRV-Cross checkout is in ignored `Odyssey_build/src/SPIRV-Cross/`; `make -j8 shader-tools` verifies and installs the reference native translator and compiles SPIRV-Cross. The full `runtime` target depends on these tools because its graphics layer translates shaders on demand. Check that the checkout still resolves to `aa217aeb6c9f0ace7a0ab233b28807edf45eb165` before rebuilding. To repeat a translation sample, run `.venv/bin/python scripts/probe_shader_translation.py --spirv-cross Odyssey_build/build/spirv-cross/spirv-cross --stage ps` from `games/odyssey/`. Use `--archive ShaderData/alComputeShader.szs --stage cs` for the compute sample and `--archive ShaderData/alPostEffectMask.szs --stage vs` for an embedded `.bfsha` sample. The probe writes only to ignored `Odyssey_build/analysis/shader-probe/`.
 
@@ -392,4 +392,4 @@ The [OdysseyDecomp project](https://github.com/MonsterDruide1/OdysseyDecomp) is 
 - The opening cutscene has severe first-use asset and shader compilation pauses. Some 300–470 ms CPU stalls remain unattributed.
 - Later game scenes and controllable play have not been verified. Visual and audio fidelity need comparison against the user's Switch output.
 - The copied renderer has caused macOS GPU driver kernel panics in earlier full-game runs. Short monitored tests later exited normally; longer-run stability remains unknown.
-- The copied host still needs an Odyssey-specific audit for game services, controls, and saves. `prod.keys` stays outside this repository and is used only in memory during local inspection.
+- The copied host still needs an Odyssey-specific audit for game services, controls, and saves. keys file stays outside this repository and is used only in memory during local inspection.

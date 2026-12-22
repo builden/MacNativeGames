@@ -2,12 +2,15 @@
 # layer (third_party/d2r_gfx), the shader translator (prebuilt/) and the scripts are this folder's own copies, forked from
 # games/totk; nothing here reads games/totk. Everything generated goes to the work folder.
 # Inputs come from scripts/extract_exefs.py, scripts/merge_romfs.py and the rewrite (see README.md), then:
+#   make rewrite   # third_party/d2r/patch_nso.py: sdk and main for Apple silicon into $(WORK)/rewritten/v101
 #   make prepare   # scripts/prepare_runtime.py: tables, RomFS index, fonts config
 #   make runtime   # AC_build/build/alc-native
 #   make boot      # run it from the work folder (cwd: extracted/ and rewritten/ are read relative to it)
+# build.py runs every step in order for MNG Launcher (python3 build.py <game> -k <prod.keys> [--update <1.0.1 NSP>] ...).
 
 # opus and libvpx come from the repository's tools/deps: made once per Mac from pinned sources (no Homebrew).
 # make runs here (games/<game>); set a *_PREFIX to use another build.
+GAME_DEFINE := -DGAME_ALC=1   # the game's identity macro on every compile (tests/test_game_define.py)
 OPUS_PREFIX ?= $(or $(shell python3 ../../tools/deps prefix opus),$(error tools/deps could not make opus))
 VPX_PREFIX ?= $(or $(shell python3 ../../tools/deps prefix libvpx),$(error tools/deps could not make libvpx))
 
@@ -19,13 +22,20 @@ NATIVE_OPT ?= -O2
 GFX_SRC := $(wildcard third_party/d2r_gfx/gfx/nvn/*.c third_party/d2r_gfx/gfx/nvn/*.m third_party/d2r_gfx/gfx/nvn/*.S third_party/d2r_gfx/gfx/tex/*.c third_party/d2r_gfx/gfx/tex/*.m)
 GFX_OBJECTS := $(patsubst %,$(OUT)/obj/%.o,$(GFX_SRC))
 GFX_HEADERS := $(wildcard third_party/d2r_gfx/gfx/nvn/*.h third_party/d2r_gfx/gfx/nvn/include/*.h third_party/d2r_gfx/host/*.h)
-GFX_FLAGS := -std=gnu11 -Wno-error -Wno-unused-function -Wno-unused-parameter -fobjc-arc -DGAME_ALC -Ithird_party/d2r_gfx/gfx/nvn/include
+GFX_FLAGS := -std=gnu11 -Wno-error -Wno-unused-function -Wno-unused-parameter -fobjc-arc $(GAME_DEFINE) -Ithird_party/d2r_gfx/gfx/nvn/include
 
 RUNTIME_SRC := $(filter-out runtime/frontend_ios.m,$(wildcard runtime/*.c runtime/*.m runtime/*.S))
 RUNTIME_HEADERS := $(wildcard runtime/*.h)
 GENERATED := $(OUT)/runtime_tables.h $(OUT)/romfs_config.h $(OUT)/shared_fonts_config.h
 
-.PHONY: prepare runtime boot clean
+.PHONY: prepare runtime boot clean rewrite
+# The rewrite (CHANGELOG stage 1): the native ruleset without the host-private gates, sdk then main, from the verified
+# 1.0.1 ExeFS; the result is checked against rewritten_sha256 (assets/expected-v1.0.1.json) by build.py and make prepare.
+REWRITE_ENV := DM_RULESET=native DM_PRIVATE_GATES=0
+rewrite:
+	@mkdir -p "$(WORK)/rewritten/v101"
+	for m in sdk main; do $(REWRITE_ENV) "$(PY)" -B third_party/d2r/patch_nso.py "$(WORK)/extracted/v101/exefs/$$m" "$(WORK)/rewritten/v101" $$m || exit 1; done
+
 prepare:
 	"$(PY)" scripts/prepare_runtime.py --work "$(WORK)"
 
@@ -41,7 +51,7 @@ $(OUT)/obj/%.o: % $(GFX_HEADERS) Makefile
 # these targets (make passes it to what they are made of): the translator and spirv-cross targets keep their own flags.
 $(OUT)/alc-native: export MACOSX_DEPLOYMENT_TARGET := 26.0
 $(OUT)/alc-native: $(RUNTIME_SRC) $(RUNTIME_HEADERS) $(GENERATED) $(GFX_OBJECTS) Makefile
-	xcrun clang -std=c11 $(NATIVE_OPT) -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+	xcrun clang $(GAME_DEFINE) -std=c11 $(NATIVE_OPT) -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
 	  -Ithird_party/d2r_gfx/gfx/nvn/include -I$(OUT) -I$(OPUS_PREFIX)/include/opus -I$(VPX_PREFIX)/include \
 	  $(RUNTIME_SRC) $(GFX_OBJECTS) $(OPUS_PREFIX)/lib/libopus.a $(VPX_PREFIX)/lib/libvpx.a \
 	  -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework ImageIO -framework CoreGraphics \
@@ -115,7 +125,7 @@ GAME ?=
 KEYS ?=
 $(OUT)/launcher: export MACOSX_DEPLOYMENT_TARGET := 26.0
 $(OUT)/launcher: app/launcher.m Makefile
-	xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror -fobjc-arc app/launcher.m -framework Cocoa -o "$@"
+	xcrun clang $(GAME_DEFINE) -std=gnu11 -O2 -Wall -Wextra -Werror -fobjc-arc app/launcher.m -framework Cocoa -o "$@"
 $(OUT)/AppIcon.icns:
 	@if [ -n "$(GAME)" ] && [ -n "$(KEYS)" ]; then cd scripts && "$(PY)" extract_app_icon.py "$(GAME)" --keys "$(KEYS)" --title 01007300020fa000 --output "$(abspath $@)"; \
 	 else echo "no GAME= / KEYS=: the app gets no icon"; fi
@@ -124,6 +134,8 @@ $(OUT)/AppIcon.icns:
 # (another Mac, a copy, a USB disk) without this repository. The copies use APFS clonefile where the volume allows it
 # (instant, no extra space until a file changes). SELF_CONTAINED=0 keeps the old thin app that points at $(WORK).
 SELF_CONTAINED ?= 1
+# SIGN=0: the caller signs the app itself (build.py does, after adding its own Info.plist keys: one pass over the bundle).
+SIGN ?= 1
 app: runtime shader-tools $(OUT)/launcher $(OUT)/AppIcon.icns
 	rm -rf "$(APP)" && mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	@if [ -d "$(OUT)/shader-seed" ]; then rm -rf "$(APP)/Contents/Resources/shader-seed"; cp -R "$(OUT)/shader-seed" "$(APP)/Contents/Resources/shader-seed"; \
@@ -157,7 +169,7 @@ app: runtime shader-tools $(OUT)/launcher $(OUT)/AppIcon.icns
 	  '<key>NSHighResolutionCapable</key><true/>' \
 	  '<key>ALCWorkFolder</key><string>$(abspath $(WORK))</string>' \
 	  '</dict></plist>' > "$(APP)/Contents/Info.plist"
-	codesign --force --sign - "$(APP)"
+	@if [ "$(SIGN)" = "1" ]; then codesign --force --sign - -r='designated => identifier "org.macnativegames.alc"' "$(APP)"; fi   # the bundle ID as requirement (build_app.sign_app)
 	@echo "built $(APP) (game data stay in $(abspath $(WORK)))"
 
 # Install the (small) app where Launchpad and Spotlight look: /Applications, or ~/Applications when that is not writable.

@@ -14,6 +14,7 @@
    Patches come from <work>/patches (scripts/prepare_patches.py, make_res_patch.py); a missing one is left out and the
    window says so. */
 #import <Cocoa/Cocoa.h>
+#include "../runtime/exit_reason.h"   /* every way out says why */
 #include <stdarg.h>
 #include <errno.h>
 #include <string.h>
@@ -106,7 +107,7 @@ static NSString *screen_name(NSScreen *s) { return s.localizedName ?: @"?"; }
     self.hud = [NSButton checkboxWithTitle:T("Mostrar FPS y resolución (tecla 1 lo oculta)", "Show FPS and resolution (key 1 hides it)") target:self action:@selector(changed:)];
     self.note = [NSTextField wrappingLabelWithString:@""]; self.note.textColor = NSColor.secondaryLabelColor; self.note.font = [NSFont systemFontOfSize:11];
     self.play = [NSButton buttonWithTitle:T("Jugar", "Play") target:self action:@selector(start:)]; self.play.keyEquivalent = @"\r";
-    NSButton *quit = [NSButton buttonWithTitle:T("Salir", "Quit") target:NSApp action:@selector(terminate:)]; quit.keyEquivalent = @"\033";
+    NSButton *quit = [NSButton buttonWithTitle:T("Salir", "Quit") target:self action:@selector(quitButton:)]; quit.keyEquivalent = @"\033";
 
     NSGridView *grid = [NSGridView gridViewWithViews:@[
         @[[self label:T("Preset", "Preset")], self.preset],
@@ -221,11 +222,12 @@ static NSString *screen_name(NSScreen *s) { return s.localizedName ?: @"?"; }
 - (void)start:(id)sender { (void)sender; [self save]; self.launch = YES; [NSApp stop:nil]; [self.window orderOut:nil];
     NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
     [NSApp postEvent:e atStart:YES]; }
-- (void)windowWillClose:(NSNotification *)n { (void)n; if (!self.launch) { [self save]; [NSApp terminate:nil]; } }
+- (void)quitButton:(id)sender { (void)sender; mng_quit("exit-settings-quit", "the settings window's Quit button"); }
+- (void)windowWillClose:(NSNotification *)n { (void)n; if (!self.launch) { [self save]; mng_quit("exit-settings-close", "the settings window was closed without starting the game"); } }
 @end
 
 static void fail(NSString *s) {
-    NSAlert *a = [NSAlert new]; a.messageText = T("Bayonetta 3 no pudo arrancar", "Bayonetta 3 could not start"); a.informativeText = s; [a runModal];
+    NSAlert *a = [NSAlert new]; a.messageText = T("Pokémon Legends: Arceus no pudo arrancar", "Pokémon Legends: Arceus could not start"); a.informativeText = s; [a runModal];
 }
 static void pla_trace(const char *fmt, ...) {
     if (!getenv("PLA_TRACE")) return;   /* PLA_TRACE=1 writes the launcher's start-up steps to /tmp/pla_launcher_trace.log */
@@ -242,7 +244,8 @@ int main(int argc, char **argv) {
         Launcher *l = [Launcher new]; NSApp.delegate = l;
         /* PLA_AUTOSTART=1 (tests, packaging check): skip the window and go straight to the game, the way a player's
            Start click would. */
-        if (getenv("PLA_AUTOSTART")) { l.launch = YES; NSApp.delegate = l; } else [NSApp run];
+        if (getenv("PLA_AUTOSTART")) l.launch = YES;
+        mng_quit_watch(); [NSApp run];
         if (!l.launch) return 0;
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         pla_trace("launch=1");
@@ -290,8 +293,11 @@ int main(int argc, char **argv) {
         setenv("TOTK_ROMFS_PROOF_DIR", data.fileSystemRepresentation, 1);
         NSString *preferred = NSLocale.preferredLanguages.firstObject; if (preferred) setenv("TOTK_LOCALE", preferred.UTF8String, 1);
         setenv("TOTK_GPU_ALLOW_SUBMIT", "1", 1); setenv("TOTK_GPU_WIDEN", "1", 1); setenv("TOTK_GPU_BLOCKRT", "1", 1);
-        setenv("TOTK_GPU_MIDCLEAR", "1", 1); setenv("TOTK_GPU_BUDGET_MB", "5000", 1);
+        setenv("TOTK_GPU_MIDCLEAR", "1", 1);
         setenv("DM_PRESENT_LINK_FALLBACK", "1", 1);   // keep presenting when macOS pauses the display link for a window it thinks covered
+        /* The game runs from the work folder, where no Info.plist lies above it (shared/runtime/crash_log.h crash_find_commit) */
+        NSString *commit = [NSBundle.mainBundle objectForInfoDictionaryKey:@"MNGSourceCommit"];
+        if ([commit isKindOfClass:NSString.class] && commit.length) setenv("TOTK_SOURCE_COMMIT", commit.UTF8String, 1);
         setenv("TOTK_SLOT_OWNER", "user", 1); setenv("TOTK_SLOT_PURPOSE", "player", 1);
         unsetenv("TOTK_HEADLESS");
         { NSString *cmds = [data stringByAppendingPathComponent:@"input.txt"]; FILE *cf = fopen(cmds.fileSystemRepresentation, "w"); if (cf) fclose(cf);

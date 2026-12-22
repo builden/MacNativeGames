@@ -47,6 +47,13 @@ static uint64_t rs_spin_ns(void) {
     /* Ocarina, 2026-11-24 (M6, field, 1080p, about 99 fps, 20 s each at one place, "flag rs_spin_us"): 20 us 326-327 % CPU
        of the process, 5 us 308 % at the same fps (99.2 against 98.6-100.1), 1 us 293 % but 97.4 fps. */
     enum { RS_SPIN_DEFAULT_US = 5 };
+#elif defined(GAME_BOTW190) && !TARGET_OS_IPHONE
+    /* Breath of the Wild 1.9.0 on the Mac, Kakariko at night, "flag rs_spin_us" 20 / 5 switched in ABBA pairs inside one run
+       (Link standing still, frame step pinned): 1080p (about 100 fps) frame p50 -0.11 +- 0.07 ms and p95 -0.25 +- 0.11 ms
+       over 8 pairs (95 % intervals), GPU time unchanged; 3840x2160 (GPU-bound, about 45 fps) frame unchanged, process CPU
+       about -2 points, the same in separate runs of the recorded Kakariko route (two each way, TOTK_RS_SPIN_US=5 or not).
+       Not measured on 1.6.0 (20 us there) nor on an iPhone or iPad (the render stream is off there by default). */
+    enum { RS_SPIN_DEFAULT_US = 5 };
 #else
     /* Tears of the Kingdom 1.4.3 (2026-11-24, M6, field at the save, about 1,910 draws a frame, 15 s each at one place,
        "flag rs_spin_us"): 200 us 153-155 % CPU of the process at 82.5-83.0 fps; 50 us 146 %; 20 us 143-145 % at
@@ -192,10 +199,16 @@ static void rs_sync(void) {
     if (!g_rs_created) return;
     if (g_rs_active) MDIE("render stream: sync inside a streamed pass");
     rs_publish();
-    uint64_t t0 = rs_now(), produced = g_rs_fifo.produced;
-    while (atomic_load_explicit(&g_rs_fifo.consumed, memory_order_acquire) != produced) {
+    uint64_t t0 = rs_now(), produced = g_rs_fifo.produced, done;
+    nvn_encode_wait wait = {.looked = t0}; int said = 0;
+    while ((done = atomic_load_explicit(&g_rs_fifo.consumed, memory_order_acquire)) != produced) {
         __builtin_arm_wfe();
-        if ((rs_now() - t0) > 2000000000ull) MDIE("render stream: the encode stage did not drain in 2 s");
+        uint64_t still = nvn_encode_wait_look(&wait, done, rs_now());
+        if (still < NVN_ENCODE_SLOW_NS) continue;
+        uint64_t op = nvn_encode_fifo_at(&g_rs_fifo, done);
+        const char *at = op == RS_BEGIN ? "opening a pass" : op == RS_END ? "closing a pass" : "inside a pass";
+        if (!said++) MLOG("[nvn] 编码线程 2 s 没有处理完一个包，继续等 | the encode stage has been %s (packet %llu) for 2 s; waiting", at, (unsigned long long)op);
+        if (still > NVN_ENCODE_STUCK_NS) MDIE("render stream: the encode stage has been %s (packet %llu) for 30 s", at, (unsigned long long)op);
     }
     uint64_t dt = rs_now() - t0; g_rs_syncs++; g_rs_sync_ns += dt; if (dt > g_rs_sync_max_ns) g_rs_sync_max_ns = dt;
     if (totk_tl_on()) totk_tl(TL_RS_JOIN, dt, g_rs_syncs);

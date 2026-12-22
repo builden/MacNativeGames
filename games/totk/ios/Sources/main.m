@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#include "../../runtime/exit_reason.h"   /* every way out says why */
 #import <AVFAudio/AVFAudio.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <GameController/GameController.h>
@@ -248,6 +249,7 @@ static void cloud_folder_apply(void) {
 /* Key 1's settings panel is Mac only (runtime/frontend.m). */
 void runtime_settings_toggle(void) {}
 void runtime_settings_page(int page) { (void)page; }
+void runtime_settings_press(int n) { (void)n; }
 #if !TARGET_OS_VISION
 static void apply_display_settings(void);   // below, next to the pane helpers it uses
 #endif
@@ -842,6 +844,9 @@ static void apply_settings(void) {
     NSString *font = [res stringByAppendingPathComponent:@"font"]; setenv("TOTK_FONT_DIR",font.fileSystemRepresentation,1);
     // Same player environment as the Mac launcher (app/launcher.m); the bundle is read-only, so state goes to Documents.
     setenv("TOTK_PROFILE_DIR",[docs stringByAppendingPathComponent:@"save"].fileSystemRepresentation,1);
+    // the button map and the controller type (controls.txt, controller-type.txt beside it: shared/runtime/gamepad_core.h,
+    // gamepad_settings.h), as the Mac launcher sets it (app/launcher.m); without it both were ignored (issue #2459)
+    setenv("TOTK_CONTROLS",[docs stringByAppendingPathComponent:@"controls.txt"].fileSystemRepresentation,0);
     setenv("TOTK_GAME_SLOT_DIR",[docs stringByAppendingPathComponent:@"game-slot"].fileSystemRepresentation,1);
     setenv("TOTK_ROMFS_PROOF_DIR",docs.fileSystemRepresentation,1);   // hash the 17 GB RomFS once, not on every launch
     for (NSString *name in @[@"TOTK_GPU_ALLOW_SUBMIT",@"TOTK_GPU_WIDEN",@"TOTK_GPU_BLOCKRT",@"TOTK_GPU_MIDCLEAR"]) setenv(name.UTF8String,"1",1);
@@ -928,7 +933,7 @@ static void apply_settings(void) {
     unsetenv("TOTK_AUTOLOAD");
     chdir(docs.fileSystemRepresentation);
     const char *probe = getenv("TOTK_IOS_PROBE");
-    if (probe && strncmp(probe, "probe", 5)) { fprintf(stderr,"invalid TOTK_IOS_PROBE\n"); abort(); }
+    if (probe && strncmp(probe, "probe", 5)) { mng_abort("exit-ios-probe", "an invalid TOTK_IOS_PROBE: %s", probe); }
     host_argv[0] = strdup("TOTK"); host_argv[1] = strdup(res.fileSystemRepresentation); host_argv[2] = strdup(probe ? probe : "boot");
     return YES;   // the window is made when the window scene connects (TOTKSceneDelegate)
 }

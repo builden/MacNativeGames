@@ -3,6 +3,7 @@
 #include "dlc.h"
 #include "romfs_path.h"
 #include "fs_host.h"
+#include "image_steady.h"   /* a file that changes while it is hashed */
 #include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -79,16 +80,20 @@ static void init(void) {
             fprintf(stderr, "[acnh] DLC unchanged; reused full SHA256 verification record: %s index=%d files=%zu\n", image->title, image->index, image->count);
             continue;
         }
-        CC_SHA256_CTX hash; CC_SHA256_Init(&hash);
-        for (uint64_t pos = 0; pos < image->size;) {
-            size_t size = image->size - pos > (8u << 20) ? (8u << 20) : (size_t)(image->size - pos);
-            ssize_t n = pread(fd, buffer, size, (off_t)pos); need(n > 0, "DLC image hash read");
-            CC_SHA256_Update(&hash, buffer, (CC_LONG)n); pos += (uint64_t)n;
+        for (int pass = 1, steady = 0; !steady; pass++) {
+            CC_SHA256_CTX hash; CC_SHA256_Init(&hash);
+            for (uint64_t pos = 0; pos < image->size;) {
+                size_t size = image->size - pos > (8u << 20) ? (8u << 20) : (size_t)(image->size - pos);
+                ssize_t n = pread(fd, buffer, size, (off_t)pos); need(n > 0, "DLC image hash read");
+                CC_SHA256_Update(&hash, buffer, (CC_LONG)n); pos += (uint64_t)n;
+            }
+            uint8_t digest[32]; char hex[65]; CC_SHA256_Final(digest, &hash);
+            for (unsigned j = 0; j < 32; j++) snprintf(hex + j * 2, 3, "%02x", digest[j]);
+            need(!strcmp(hex, image->sha256), "DLC image SHA-256 mismatch");
+            need(!fstat(fd, &after), "DLC image stat after hash");
+            steady = image_steady("add-on content", &before, &after, pass); need(steady >= 0, "DLC image changed during verification");
+            before = after; want = proof_for(&before, image->sha256);
         }
-        uint8_t digest[32]; char hex[65]; CC_SHA256_Final(digest, &hash);
-        for (unsigned j = 0; j < 32; j++) snprintf(hex + j * 2, 3, "%02x", digest[j]);
-        need(!strcmp(hex, image->sha256), "DLC image SHA-256 mismatch");
-        need(!fstat(fd, &after) && same_file(&before, &after), "DLC image changed during verification");
         image_fds[i] = fd; image_stats[i] = after; proof_save(image->title, &want);
         fprintf(stderr, "[acnh] DLC verified: %s index=%d files=%zu\n", image->title, image->index, image->count);
     }
@@ -142,13 +147,11 @@ static int path_slot(const char *path) {
     pthread_mutex_unlock(&lock); return slot;
 }
 int runtime_dlc_owns(const char *path) { return path_slot(path) >= 0; }
-static int resolve(const char *path, char relative[4096], int directory) {
+static int resolve(const char *path, char relative[FS_PATH_SIZE], int directory) {
     int slot = path_slot(path); if (slot < 0) return -1;
-    const char *p = strchr(path, ':') + 1; if (*p != '/') return -1;
-    while (*p == '/') p++;
-    if (snprintf(relative, 4096, "%s", p) >= 4096) return -1;
-    if (directory) { size_t n = strlen(relative); while (n && relative[n - 1] == '/') relative[--n] = 0; }
-    return (!*relative && directory) || romfs_path_valid_relative(relative) ? slot : -1;
+    char plain[FS_PATH_SIZE]; if (fs_path_normalize(strchr(path, ':') + 1, plain)) return -1;
+    if (!plain[1] && !directory) return -1;   /* the mount itself is a folder */
+    strcpy(relative, plain + 1); return slot;
 }
 static const DlcFile *find_file(int slot, const char *path) {
     const DlcImage *image = &dlc_images[slot]; size_t lo = 0, hi = image->count;
@@ -157,7 +160,7 @@ static const DlcFile *find_file(int slot, const char *path) {
 }
 unsigned runtime_dlc_open(int *fd, uint64_t *base, uint64_t *size, const char *path, int mode) {
     if (mode != 1) return READ_ONLY;
-    char relative[4096]; int slot = resolve(path, relative, 0); if (slot < 0) return NOT_FOUND;
+    char relative[FS_PATH_SIZE]; int slot = resolve(path, relative, 0); if (slot < 0) return NOT_FOUND;
     const DlcFile *file = find_file(slot, relative); if (!file) return NOT_FOUND;
     struct stat now;
     need(!fstat(image_fds[slot], &now) && same_file(&now, &image_stats[slot]), "DLC image changed after verification");
@@ -166,7 +169,7 @@ unsigned runtime_dlc_open(int *fd, uint64_t *base, uint64_t *size, const char *p
 }
 unsigned runtime_dlc_entry_type(int *out, const char *path) {
     if (!out) return INVALID;
-    char relative[4096]; int slot = resolve(path, relative, 1); if (slot < 0) return NOT_FOUND;
+    char relative[FS_PATH_SIZE]; int slot = resolve(path, relative, 1); if (slot < 0) return NOT_FOUND;
     if (!*relative) { *out = 0; return 0; }
     if (find_file(slot, relative)) { *out = 1; return 0; }
     size_t n = strlen(relative);
@@ -177,7 +180,7 @@ unsigned runtime_dlc_entry_type(int *out, const char *path) {
 unsigned runtime_dlc_directory(const char *path, int mode, void (*add)(void *, const char *, int, int64_t), void *ctx) {
     if (mode < 1 || mode > 3 || !add) return INVALID;
     int type; unsigned result = runtime_dlc_entry_type(&type, path); if (result || type != 0) return result ? result : NOT_FOUND;
-    char relative[4096]; int slot = resolve(path, relative, 1); if (slot < 0) return NOT_FOUND;
+    char relative[FS_PATH_SIZE]; int slot = resolve(path, relative, 1); if (slot < 0) return NOT_FOUND;
     size_t n = strlen(relative); char last[769] = "";
     for (size_t i = 0; i < dlc_images[slot].count; i++) {
         const DlcFile *file = &dlc_images[slot].files[i]; const char *p = file->path;

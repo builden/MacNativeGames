@@ -3,6 +3,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tests'))
+from game_build import game_define  # noqa: E402  the game's own macros, as its Makefile passes (unification)
 
 GAME = Path(__file__).resolve().parents[1]
 
@@ -41,8 +44,10 @@ int main(int argc, char **argv) {
     setting[0]=1; handler(&session,&rq,&rs); if (!rs.result || rs.data_size) return 8;
     rq.cmd=13; rq.data=(void *)uid; rq.data_size=sizeof uid; memset(&rs,0,sizeof rs);
     handler(&session,&rq,&rs); if (rs.result || rs.data_size!=1 || rs.data[0]) return 9;
+    /* any local user gets the same offline answer (olsc_host.c, 5a015180: a new user's first start asks for the
+       other users' settings, and an error there stopped the new island) */
     uid[0]=3; memset(&rs,0,sizeof rs); handler(&session,&rq,&rs);
-    if (!rs.result || rs.data_size) return 3;
+    if (rs.result || rs.data_size!=1 || rs.data[0]) return 3;
     if (argc>1) { rq.cmd=99; handler(&session,&rq,&rs); return 4; }
     close_session(session.state); return 0;
 }
@@ -51,7 +56,7 @@ int main(int argc, char **argv) {
             root = Path(temporary)
             probe, binary = root / "olsc.c", root / "olsc"
             probe.write_text(source)
-            subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            subprocess.run(["xcrun", "clang", *game_define("acnh"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                             "-I", str(GAME / "runtime"), str(probe), str(GAME / "runtime/olsc_host.c"),
                             "-o", str(binary)], check=True, capture_output=True)
             subprocess.run([str(binary)], check=True, capture_output=True)
@@ -64,6 +69,9 @@ int main(int argc, char **argv) {
 #include <stdlib.h>
 #include <string.h>
 _Noreturn void runtime_fail(const char *message) { (void)message; abort(); }
+/* account.c's async contexts signal their event at once (5a015180); not reached here */
+void hle_bind_system_event(void *event, int autoclear) { (void)event; (void)autoclear; }
+void hle_signal_system_event(void *event) { (void)event; }
 int main(int argc, char **argv) {
     if (argc != 2 || setenv("TOTK_PROFILE_DIR", argv[1], 1)) return 1;
     typedef unsigned (*Count)(int *);
@@ -84,12 +92,12 @@ int main(int argc, char **argv) {
             root = Path(temporary)
             probe, binary = root / "account.c", root / "account"
             probe.write_text(source)
-            subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            subprocess.run(["xcrun", "clang", *game_define("acnh"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                             "-I", str(GAME / "runtime"), str(probe), str(GAME / "runtime/account.c"),
                             "-o", str(binary)], check=True, capture_output=True)
             subprocess.run([str(binary), str(root / "profile")], check=True, capture_output=True)
 
-    def test_inactivity_query_tracks_both_setters(self):
+    def test_communication_is_not_restricted(self):
         source = r'''
 #include "runtime.h"
 #include <stdlib.h>
@@ -98,27 +106,18 @@ uint64_t runtime_desired_language(void) { return 0; }
 int runtime_core_away(void) { return 0; }
 void runtime_core_back(int *away) { (void)away; }
 void hle_bind_system_event(void *event, int clear) { (void)event; (void)clear; }
+void *runtime_symbol(const char *name) { (void)name; return NULL; }
 _Noreturn void runtime_fail(const char *message) { (void)message; abort(); }
 int main(void) {
-    typedef unsigned char (*Get)(void);
-    typedef void (*Set)(unsigned char);
-    Get get = (Get)runtime_applet_override("_ZN2nn2oe37IsUserInactivityDetectionTimeExtendedEv");
-    Set safe = (Set)runtime_applet_override("_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb");
-    Set unsafe = (Set)runtime_applet_override("_ZN2nn2oe44SetUserInactivityDetectionTimeExtendedUnsafeEb");
-    Get communication = (Get)runtime_applet_override("_ZN2nn4pctl28IsFreeCommunicationAvailableEv");
-    if (!communication || !communication()) return 6;
-    if (!get || !safe || !unsafe || get()) return 1;
-    safe(1); if (!get()) return 2;
-    unsafe(0); if (get()) return 3;
-    unsafe(1); if (!get()) return 4;
-    safe(0); return get() ? 5 : 0;
+    unsigned char (*communication)(void) = runtime_applet_override("_ZN2nn4pctl28IsFreeCommunicationAvailableEv");
+    return communication && communication() ? 0 : 1;
 }
 '''
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             probe, binary = root / "applet.c", root / "applet"
             probe.write_text(source)
-            subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            subprocess.run(["xcrun", "clang", *game_define("acnh"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                             "-I", str(GAME / "runtime"), str(probe), str(GAME / "runtime/applet_host.c"),
                             "-o", str(binary)], check=True, capture_output=True)
             subprocess.run([str(binary)], check=True, capture_output=True)

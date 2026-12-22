@@ -38,7 +38,7 @@ enum {
     OOT_VR_FILL_FN_CELL = 96,     /* data page: the view fill's host function */
     OOT_VR_PLACE_FN_CELL = 104,   /* data page: an actor's new place, the host function */
     OOT_VR_LOD_CELL = 112,        /* data page: the factor on the views' projected-size scale (float; 1 = the game's) */
-    OOT_VR_CALL_STUB = 512,       /* text padding after the time-step and resolution veneers (they end at +372) */
+    OOT_VR_CALL_STUB = 512,       /* text padding after the time-step, resolution, water and physics-step veneers (they end at +432) */
     OOT_VR_FOV_STUB = 512 + 256,
     OOT_VR_PLAYER_STUB = 512 + 256 + 32,
     OOT_VR_FILL_STUB = 512 + 256 + 32 + 256,
@@ -559,7 +559,7 @@ static oot_guest_call *oot_vr_hook_dispatch(oot_hook_regs *r, uint64_t stub_retu
 static void oot_vr_hooks_install(Module *m, uint64_t pad, uint64_t page) {
     const uintptr_t b = (uintptr_t)m->base;
     const uint64_t body = pad + OOT_VR_HOOK_BODY, stubs = pad + OOT_VR_HOOK_STUBS, end = stubs + OOT_VR_HOOK_COUNT * OOT_HOOK_STUB_WORDS * 4;
-    const uint64_t limit = m->ro_off && m->ro_off < ((m->text_end + 0x3fff) & ~0x3fffULL) ? m->ro_off : (m->text_end + 0x3fff) & ~0x3fffULL;
+    const uint64_t limit = oot_pad_end(m);   /* oot_stub_area.h */
     if (end > limit || page + OOT_VR_HOOK_FN_CELL + 8 > m->size) runtime_fail("OOT VR: no room left for the hooks");
     for (uint64_t k = body; k < end; k++) if (m->base[k]) runtime_fail("OOT VR: text padding already in use (hooks)");
     for (uint64_t k = page + OOT_VR_HOOK_FN_CELL; k < page + OOT_VR_HOOK_FN_CELL + 8; k++) if (m->base[k]) runtime_fail("OOT VR: data page already in use (hooks)");
@@ -592,10 +592,47 @@ static void oot_vr_hooks_install(Module *m, uint64_t pad, uint64_t page) {
     }
     const uint64_t thunks_end = oot_bombs_thunks_install(m, end, limit);   /* two float thunks for the bombs' calls, after the stubs */
     const uint64_t lod_end = oot_lt_install(m, thunks_end, limit, page, body);   /* the depth sums' two veneers (row 18) */
-    fprintf(stderr, "[vr] OOT: %d small hooks on the shared body (%llu bytes of text padding left)\n", installed, (unsigned long long)(limit - lod_end));
+    fprintf(stderr, "[vr] OOT: %d small hooks on the shared body (%llu bytes of the stub area left, oot_stub_area.h)\n", installed, (unsigned long long)(limit - lod_end));
 }
 
 int runtime_oot_vr_hooks_on(void) { return oot_vr_hook_stubs != 0; }
+
+/* Without the VR hooks, use their vacant body and first stub for just the
+   note wait. Keep oot_vr_hook_stubs zero: none of the VR features are on.
+   A different build or a mod at this site leaves normal controls intact. */
+static oot_guest_call *oot_note_dispatch(oot_hook_regs *r, uint64_t stub_return) {
+    (void)stub_return;
+    return runtime_oot_touchpad_active() ? oot_ocarina_update(r, 0) : NULL;
+}
+static void oot_note_wait_install(Module *m) {
+    if (oot_pad_in_text() || runtime_oot_vr_hooks_on()) return;
+    const oot_hook_site *h = NULL;
+    for (unsigned i = 0; i < OOT_VR_HOOK_COUNT; ++i)
+        if (OOT_VR_HOOKS[i].fn == oot_ocarina_tick) h = &OOT_VR_HOOKS[i];
+    const uint64_t pad = oot_pad_begin(m), page = (m->file_size + 0x3fff) & ~0x3fffULL;
+    const uint64_t body = pad + OOT_VR_HOOK_BODY, stub = pad + OOT_VR_HOOK_STUBS, cell = page + OOT_VR_HOOK_FN_CELL;
+    uint32_t words[OOT_HOOK_BODY_WORDS], code[OOT_HOOK_STUB_WORDS];
+    const uint32_t active = 0x39406008;   /* ldrb w8, [x0, #0x18], update 131072 */
+    if (!h || h->site + 28 > m->text_end || stub + sizeof code > oot_pad_end(m) || stub + sizeof code > m->size ||
+        cell + 8 > m->size ||
+        memcmp(m->base + h->site, &h->word, 4) || memcmp(m->base + h->site + 24, &active, 4)) goto off;
+    for (uint64_t i = body; i < stub + sizeof code; ++i) if (m->base[i]) goto off;
+    for (uint64_t i = cell; i < cell + 8; ++i) if (m->base[i]) goto off;
+    const uint32_t branch = oot_vr_b(h->site, stub);
+    const uintptr_t b = (uintptr_t)m->base;
+    if (!branch || oot_hook_body(b + body, b + page, OOT_VR_HOOK_FN_CELL, words) ||
+        oot_hook_stub(h->word, h->after, b + stub, b + h->site, b + body, code)) goto off;
+    void *host = runtime_hle_wrap_named((void *)oot_note_dispatch, "OoT ocarina note wait");
+    if (!host) goto off;
+    memcpy(m->base + cell, &host, 8);
+    memcpy(m->base + body, words, sizeof words);
+    memcpy(m->base + stub, code, sizeof code);
+    memcpy(m->base + h->site, &branch, 4);
+    return;
+off:
+    fprintf(stderr, "[oot] note wait unavailable, DualSense touchpad notes disabled\n");
+}
+
 static int oot_vr_wanted(void) {
     const char *e = getenv("TOTK_VR_CONTROL");
     return e && *e && !getenv("TOTK_EXPORT_IOS");
@@ -614,8 +651,8 @@ static void oot_vr_install(Module *m) {
     if (player_have != OOT_VR_PLAYER_WORD) runtime_fail("OOT VR: the player update site differs from verified update 131072");
     if (fill_have != OOT_VR_FILL_WORD) runtime_fail("OOT VR: the view fill site differs from verified update 131072");
     if (place_have != OOT_VR_PLACE_WORD) runtime_fail("OOT VR: the actor place site differs from verified update 131072");
-    const uint64_t page = (m->file_size + 0x3fff) & ~0x3fffULL, rx_end = (m->text_end + 0x3fff) & ~0x3fffULL;
-    const uint64_t pad = (m->text_end + 15) & ~15ULL, call_stub = pad + OOT_VR_CALL_STUB, fov_stub = pad + OOT_VR_FOV_STUB;
+    const uint64_t page = (m->file_size + 0x3fff) & ~0x3fffULL, rx_end = oot_pad_end(m);
+    const uint64_t pad = oot_pad_begin(m), call_stub = pad + OOT_VR_CALL_STUB, fov_stub = pad + OOT_VR_FOV_STUB;
     const uint64_t player_stub = pad + OOT_VR_PLAYER_STUB, fill_stub = pad + OOT_VR_FILL_STUB, place_stub = pad + OOT_VR_PLACE_STUB;
     const uintptr_t b = (uintptr_t)m->base;
     uint32_t call[OOT_VR_CALL_WORDS], fov[OOT_VR_FOV_WORDS], player[OOT_VR_CALL_WORDS], fill[OOT_VR_CALL_WORDS], place[OOT_VR_CALL_WORDS];

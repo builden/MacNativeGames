@@ -25,8 +25,6 @@ static void set_balance(float l, float r) {
     pthread_mutex_lock(&lock); balance[0] = l; balance[1] = r; pthread_mutex_unlock(&lock);
 }
 static int64_t total_active_time(void) { return (int64_t)(runtime_now_ns() - start_ns); }   /* TimeSpan in ns */
-/* The host never sleeps the console; the extended inactivity window has no further effect. */
-static void inactivity_extended(unsigned char on) { (void)on; }
 /* No system startup logo is drawn on the host, so there is nothing to dismiss. */
 static void finish_startup_logo(void) { fprintf(stderr, "[totk] game finished startup logo\n"); }
 /* The single native executable was launched directly; it has no predecessor
@@ -49,11 +47,7 @@ static uint32_t pop(void) {
 }
 
 /* ---------- nn::prepo: play reports are not transmitted (no Nintendo servers) ---------- */
-static uint64_t reports;
-static unsigned report_save(const void *report) { (void)report; if (!(reports++ % 100)) fprintf(stderr, "[totk] play report kept local (not transmitted), count %llu\n", (unsigned long long)reports); return 0; }
-static unsigned report_save_uid(const void *report, const void *uid) { (void)uid; return report_save(report); }
-static unsigned immediate_transmission(void) { return 0; }
-static unsigned connection_status(void *report, const char *a, const char *b, const char *c) { (void)report; (void)a; (void)b; (void)c; return 0; }
+#include "play_report.h"
 
 /* ---------- nn::nfp: the host has no NFC reader ---------- */
 #define NFP_DEVICE_NOT_FOUND 0x8073u   /* nfp module 115, description 64 */
@@ -70,8 +64,15 @@ static int nfp_device_state(const void *h) { (void)h; return 0; }
 static void show_error(uint32_t result) {
     fprintf(stderr, "[totk] game error dialog: %04u-%04u (result %#x)\n", 2000 + (result & 0x1ff), (result >> 9) & 0x1fff, result);
 }
+#if defined(GAME_FEFW)
+static uint32_t show_aoc_shop_user(const void *user) {
+    (void)user;
+    fprintf(stderr, "[totk] eShop DLC page: not available\n");
+    return 0;
+}
+#endif
 
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
 /* SDK 7 (Breath of the Wild 1.6.0, botw.md). Exit requests are handled by the window (the section brackets change nothing);
    video recording has no Mac counterpart; the DLC shop and the DLC-version error screen are console applets. */
 static void exit_section(void) {}
@@ -86,13 +87,10 @@ void *runtime_applet_override(const char *name) {
         {"_ZN2nn2am23GetAppletResourceUserIdEv", applet_resource_user_id},
         {"_ZN2nn2oe21TryPopLaunchParameterEPmPvm", try_pop_launch_parameter},
         {"_ZN2nn2oe24GetExpectedVolumeBalanceEPfS1_", get_balance}, {"_ZN2nn2oe24SetExpectedVolumeBalanceEff", set_balance},
-        {"_ZN2nn2oe25GetProgramTotalActiveTimeEv", total_active_time}, {"_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb", inactivity_extended},
-        {"_ZN2nn2oe44SetUserInactivityDetectionTimeExtendedUnsafeEb", inactivity_extended},
+        {"_ZN2nn2oe25GetProgramTotalActiveTimeEv", total_active_time},
         {"_ZN2nn2oe17FinishStartupLogoEv", finish_startup_logo}, {"_ZN2nn2oe25TryPopNotificationMessageEPj", try_pop},
         {"_ZN2nn2oe22PopNotificationMessageEv", pop},
-        {"_ZN2nn5prepo10PlayReport4SaveEv", report_save}, {"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE", report_save_uid},
-        {"_ZN2nn5prepo28RequestImmediateTransmissionEv", immediate_transmission},
-        {"_ZN2nn5prepo27AddInternetConnectionStatusEPNS0_10PlayReportEPKcS4_S4_", connection_status},
+        PLAY_REPORT_ROWS,
         {"_ZN2nn3nfp10InitializeEv", nfp_initialize}, {"_ZN2nn3nfp8FinalizeEv", nfp_finalize}, {"_ZN2nn3nfp8GetStateEv", nfp_get_state},
         {"_ZN2nn3nfp11ListDevicesEPNS0_12DeviceHandleEPii", nfp_list},
         {"_ZN2nn3nfp29AttachAvailabilityChangeEventEPNS_2os15SystemEventTypeE", nfp_attach_availability},
@@ -105,7 +103,10 @@ void *runtime_applet_override(const char *name) {
         {"_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", nfp_no_device},
         {"_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE", nfp_no_device},
         {"_ZN2nn3err9ShowErrorENS_6ResultE", show_error},
-#ifdef GAME_BOTW
+#if defined(GAME_FEFW)
+        {"_ZN2nn2ec24ShowShopAddOnContentListERKNS_7account10UserHandleE", show_aoc_shop_user},
+#endif
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
         {"_ZN2nn2oe31EnterExitRequestHandlingSectionEv", exit_section}, {"_ZN2nn2oe31LeaveExitRequestHandlingSectionEv", exit_section},
         {"_ZN2nn2oe15EnableRecordingEv", enable_recording},
         {"_ZN2nn3err40ShowUnacceptableAddOnContentVersionErrorEv", unacceptable_aoc_version},

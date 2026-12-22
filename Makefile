@@ -3,7 +3,7 @@
 #
 #   make check
 #
-# The Python tests need the packages in games/totk/requirements.txt; install them once
+# The Python tests need games/totk/requirements.txt and games/dave/requirements.txt; install them once
 # (the CI does the same with pip) and this stays offline.
 
 # The tests import compression.zstd (games/totk/scripts/make_romfs_patches.py), which is standard only from Python 3.14;
@@ -18,13 +18,18 @@ C_TEST_CFLAGS = -std=c11 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitiz
 # C_TEST_SRC_<stem> overrides the source; C_TEST_EXTRA_<stem> appends compile args.
 C_TESTS = \
 	romfs_paths \
+	fs_path \
 	feedback_settings \
+	haptics_synth \
 	controller_map \
 	keyboard_map \
 	users \
 	game_language \
 	audio_ramp \
 	bow_state \
+	oot_bow_state \
+	trigger_ready \
+	link_moves \
 	screenshot \
 	screenshot_botw \
 	agent_slot_limit \
@@ -42,6 +47,7 @@ C_TEST_EXTRA_agent_slot_limit_oot = -DAGENT_SLOT_LIMIT_H_PATH='"../games/oot/run
 
 check:
 	$(PYTHON) -m unittest discover -s tests -q
+	$(PYTHON) .github/run_source_tests.py games
 	@$(MAKE) --no-print-directory check-c
 
 check-c:

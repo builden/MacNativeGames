@@ -1,5 +1,7 @@
 /* Native ARM64 module loader. Guest images and generated metadata stay local. */
 #include "runtime.h"
+#include "symbol_bind.h"   /* rtld's rule for which definition a symbol reference binds to (relocate) */
+#include "crash_log.h"   /* a crash's whole story for the site's crash log */
 #include "totk_ui_lang.h"
 #include <TargetConditionals.h>
 #include <dlfcn.h>
@@ -24,7 +26,7 @@
 #include <errno.h>
 pthread_key_t runtime_keys[8];
 static uint64_t timer_calls, svc_calls;
-_Noreturn void runtime_fail(const char *message) { fprintf(stderr,"[totk] FAIL: %s\n",message); exit(1); }
+_Noreturn void runtime_fail(const char *message) { fprintf(stderr,"[totk] FAIL: %s\n",message); mng_fail(1, "exit-fail", "%s", message); }
 static void need(bool c,const char *m) { if(!c) runtime_fail(m); }
 /* The modules' tables (layout, symbols, relocations, gates) that scripts/prepare_runtime.py derives from the player's
    verified rewrites: runtime-tables.bin in the game data folder (game_data.h), mapped at start. Nothing of them is compiled
@@ -85,7 +87,8 @@ static unsigned hash_name(const char *s) { unsigned h=2166136261u; for(;*s;s++)h
 static void make_hash(Module *m) {
  unsigned cap=16;while(cap<m->nsym*2)cap<<=1;
  m->hash=calloc(cap,sizeof(unsigned));need(m->hash!=NULL,"symbol hash allocation");m->hash_mask=cap-1;
- for(unsigned i=1;i<m->nsym;i++)if(m->symbols[i].defined) {
+ /* the lookup by name (runtime_symbol, rtld's lookup_global_auto) finds definitions that are not LOCAL */
+ for(unsigned i=1;i<m->nsym;i++)if(m->symbols[i].defined&&m->symbols[i].binding) {
   const char *s=m->symbols[i].name;unsigned p=hash_name(s)&m->hash_mask;
   while(m->hash[p]&&strcmp(s,m->symbols[m->hash[p]].name))p=(p+1)&m->hash_mask;
   if(!m->hash[p])m->hash[p]=i;
@@ -273,6 +276,8 @@ static void export_ios_text(const char *rewritten,const char *out) {
 }
 #endif
 static void relocate(Module *m) {
+ const uint8_t *dynsym=symbol_table_of(m->base,m->key_off,m->data_off,m->nsym);
+ need(dynsym!=NULL,"module dynamic symbol table (MOD0, DT_SYMTAB)");
  for(unsigned i=0;i<m->nreloc;i++) {
   const Reloc *r=&m->relocs[i];
   need(r->where>=m->data_off&&r->where+8<=m->key_off&&r->symbol<m->nsym,"relocation bounds");
@@ -283,7 +288,13 @@ static void relocate(Module *m) {
    const Symbol *s=&m->symbols[r->symbol];void *p=r->kind==1026?runtime_observer(s->name):NULL;
    if(!p)p=runtime_override(s->name);
    if(p)p=runtime_hle_wrap_named(p,s->name);   /* host replacements run on the thread's host stack */
-   if(!p)p=s->defined?(s->value<m->key_off?m->base+s->value:NULL):runtime_symbol(s->name);
+   if(!p) {   /* symbol_bind.h: default visibility binds the first definition in load order, as rtld does */
+    uint64_t value;unsigned visibility=symbol_visibility(dynsym,r->symbol,&value);
+    need(value==s->value,"module dynamic symbol table differs from the game tables");
+    void *own=s->defined&&s->value<m->key_off?m->base+s->value:NULL;
+    p=symbol_bind(s->defined,s->binding,visibility,own,runtime_symbol,s->name);
+    if(p&&s->defined&&p!=own){if(!m->interposed)m->first_interposed=s->name;m->interposed++;}
+   }
    if(!p&&s->binding!=2){fprintf(stderr,"%s unresolved %s\n",m->name,s->name);runtime_fail("strong import unresolved");}
    if(!p)m->weak++;
    if(p&&!s->defined)m->cross++;
@@ -292,6 +303,27 @@ static void relocate(Module *m) {
   memcpy(m->base+r->where,&v,8);
  }
 }
+#if !TARGET_OS_IPHONE
+/* The nn::fs functions this runtime serves (runtime_fs_override: the RomFS and the host's save, temporary, cache and SD
+   card storage) are bound where a module imports them (relocate). A caller can also reach a function's body in the module
+   that defines it (the SDK) without an import: a player's code mod finds nn::fs::MountSdCard so (2026-12-04, Fast
+   Travel: "sm: service fsp-srv not implemented" from MountSdCard+0x48), and the body then asks Horizon's file system
+   service, which this runtime does not run. So each such body starts with a jump to the same host function as its imports:
+   ldr x16, #8; br x16; .quad <host>. No game reaches these bodies otherwise (the service is missing, the start would stop
+   there), so nothing they did before changes. */
+static void redirect_fs_bodies(void) {
+ unsigned done=0,small=0;
+ for(unsigned i=0;i<NM;i++){Module *m=&modules[i];
+  for(unsigned k=0;k<m->nsym;k++){const Symbol *s=&m->symbols[k];
+   if(!s->defined||strncmp(s->name,"_ZN2nn2fs",9)||s->value+16>m->text_end||s->value&3)continue;
+   void *p=runtime_fs_override(s->name);if(!p)continue;
+   if(s->size<16){small++;continue;}
+   p=runtime_hle_wrap_named(p,s->name);
+   uint32_t code[4]={0x58000050u,0xd61f0200u,0,0};uint64_t at=(uint64_t)(uintptr_t)p;memcpy(code+2,&at,8);   /* ldr x16, #8; br x16 */
+   memcpy(m->base+s->value,code,16);done++;}}
+ fprintf(stderr,"[totk] nn::fs bodies in the modules that define them jump to this runtime's: %u (%u too short to change)\n",done,small);
+}
+#endif
 static void verify_identity(int negative) {
  unsigned checked=0;void *original=required("nnMain");
  for(unsigned i=0;i<NM;i++)for(unsigned j=0;j<modules[i].nreloc;j++) {
@@ -302,6 +334,15 @@ static void verify_identity(int negative) {
   need(actual==(uintptr_t)original,"guest nnMain address identity changed");checked++;
  }
  need(checked>0,"nnMain identity reference missing");
+}
+/* The alignment gap between the key page and the patch area: this runtime's own code for Ocarina of Time's main goes
+   there on the Mac (oot_stub_area.h; the text padding is left to code mods). Read-execute like the patch area once it
+   holds code, otherwise left as mapped. */
+static int stub_gap_used(const Module *m) {
+ uint64_t a=m->key_off+0x4000,b=m->patch_off;
+ if(b<=a||b>m->file_size)return 0;
+ for(uint64_t k=a;k+8<=b;k+=8){uint64_t v;memcpy(&v,m->base+k,8);if(v)return 1;}
+ return 0;
 }
 static void seal(Module *m) {
  size_t rx=page_up(m->text_end),ro_end=m->data_off&~(size_t)0x3fff;
@@ -316,9 +357,11 @@ static void seal(Module *m) {
  need(mprotect(m->base+m->key_off,0x4000,PROT_READ)==0,"key page R");
  size_t patch_end=page_up(m->file_size);
  need(mprotect(m->base+m->patch_off,patch_end-m->patch_off,PROT_READ|PROT_EXEC)==0,"patch RX");
+ if(stub_gap_used(m)){uint64_t g=m->key_off+0x4000;need(mprotect(m->base+g,m->patch_off-g,PROT_READ|PROT_EXEC)==0,"stub gap RX");sys_icache_invalidate(m->base+g,m->patch_off-g);}
  sys_icache_invalidate(m->base,rx);sys_icache_invalidate(m->base+m->patch_off,patch_end-m->patch_off);
 }
 static void check_permissions(Module *m) {
+ const int gap_code=stub_gap_used(m);
  mach_vm_address_t a=(uintptr_t)m->base,end=a+m->size;
  while(a<end) {
   mach_vm_size_t size=0;vm_region_basic_info_data_64_t info;mach_msg_type_number_t count=VM_REGION_BASIC_INFO_COUNT_64;mach_port_t obj=0;
@@ -328,7 +371,8 @@ static void check_permissions(Module *m) {
   uint64_t off=a-(uintptr_t)m->base;
   vm_prot_t expected=off>=page_up(m->file_size)?(VM_PROT_READ|VM_PROT_WRITE):
    (off<page_up(m->text_end)||off>=m->patch_off)?(VM_PROT_READ|VM_PROT_EXECUTE):
-   ((off>=page_up(m->text_end)&&off<(m->data_off&~0x3fffULL))||off==m->key_off)?VM_PROT_READ:(VM_PROT_READ|VM_PROT_WRITE);
+   ((off>=page_up(m->text_end)&&off<(m->data_off&~0x3fffULL))||off==m->key_off)?VM_PROT_READ:
+   (gap_code&&off>=m->key_off+0x4000&&off<m->patch_off)?(VM_PROT_READ|VM_PROT_EXECUTE):(VM_PROT_READ|VM_PROT_WRITE);
   need(info.protection==expected,"module permission mismatch");a+=size;
  }
 }
@@ -469,7 +513,7 @@ static void crash(int num,siginfo_t *info,void *context) {
  if(runtime_gfx_fault(info->si_addr,(u->uc_mcontext->__es.__esr>>6)&1,context))return;
  if((num==SIGBUS||num==SIGSEGV)&&runtime_fault_guard){sigjmp_buf *g=runtime_fault_guard;runtime_fault_guard=NULL;siglongjmp(*g,1);}   /* guarded host access to guest memory (uniform snapshot copies, texture reads, ReadTexels / WriteTexels) */
  uint64_t pc=u->uc_mcontext->__ss.__pc,fp=u->uc_mcontext->__ss.__fp;
- signal_hex("[totk] signal=",num);signal_hex("fault=",(uintptr_t)info->si_addr);signal_hex("esr=",u->uc_mcontext->__es.__esr);
+ crash_log_begin("signal");signal_hex("[totk] signal=",num);signal_hex("fault=",(uintptr_t)info->si_addr);signal_hex("esr=",u->uc_mcontext->__es.__esr);
  {mach_vm_address_t ra=(uintptr_t)info->si_addr;mach_vm_size_t rs=0;vm_region_basic_info_data_64_t ri;mach_msg_type_number_t rc=VM_REGION_BASIC_INFO_COUNT_64;mach_port_t ro=0;
   if(mach_vm_region(mach_task_self(),&ra,&rs,VM_REGION_BASIC_INFO_64,(vm_region_info_t)&ri,&rc,&ro)==KERN_SUCCESS){signal_hex("region=",ra);signal_hex("region size=",rs);signal_hex("region prot=",(uint64_t)ri.protection|((uint64_t)ri.max_protection<<8));}}signal_hex("pc=",pc);signal_hex("lr=",u->uc_mcontext->__ss.__lr);signal_hex("fp=",fp);
 #ifdef GAME_BOTW
@@ -523,7 +567,7 @@ static void crash(int num,siginfo_t *info,void *context) {
   if(r<29&&mach_vm_read_overwrite(mach_task_self(),u->uc_mcontext->__ss.__x[r]+(uint64_t)off,8,(uintptr_t)&hp,&got)==KERN_SUCCESS&&got==8&&mach_vm_read_overwrite(mach_task_self(),hp,sizeof(hh),(uintptr_t)hh,&got)==KERN_SUCCESS&&got==sizeof(hh)&&hh[5]==hp&&hh[6]<0x40000000ULL){
    int fd=open(dp,O_WRONLY|O_CREAT|O_TRUNC,0644);if(fd>=0){uint64_t done=0;static char buf[65536];while(done<hh[6]){uint64_t n=hh[6]-done;if(n>sizeof buf)n=sizeof buf;
     if(mach_vm_read_overwrite(mach_task_self(),hp+done,n,(uintptr_t)buf,&got)!=KERN_SUCCESS||got!=n)break;if(write(fd,buf,(size_t)n)!=(ssize_t)n)break;done+=n;}close(fd);signal_hex("heapdump bytes=",done);}}}}
- _exit(128+num);
+ crash_put_memory(context); mng_exit_signal(128 + num, "exit-crash", "a crash: the report above");
 }
 static void *probe_thread(void *unused) {
  (void)unused;runtime_thread_init();
@@ -567,7 +611,7 @@ void runtime_startup_checkpoint(uintptr_t caller) {
  if(!getenv("TOTK_VERIFY_STARTUP"))return;
  need(caller==(uintptr_t)modules[0].base+GAME_ADDR(0xe995c4),"checkpoint not reached from original nnMain");
  for(unsigned i=0;i<NM;i++){uint32_t state;memcpy(&state,modules[i].base+modules[i].ctor_flag,4);need(state==2,"constructor checkpoint state");}
- printf("{\"status\":\"pass\",\"phase\":4,\"original_nnMain_return_pc\":\"0x%x\",\"scope\":\"all DT_INIT constructor loops completed; original nnMain prefix executed; stops at focus setup\"}\n", GAME_ADDR(0xe995c4));fflush(stdout);_exit(0);
+ printf("{\"status\":\"pass\",\"phase\":4,\"original_nnMain_return_pc\":\"0x%x\",\"scope\":\"all DT_INIT constructor loops completed; original nnMain prefix executed; stops at focus setup\"}\n", GAME_ADDR(0xe995c4));mng__exit(0, "exit-verify", "TOTK_VERIFY_STARTUP: the start check passed");
 }
 #ifndef GAME_BOTW160
 static void module_finis(void) { runtime_fail("guest exited: module finalizers not yet implemented"); }
@@ -603,8 +647,8 @@ static void boot(void) {
 #include <execinfo.h>
 void (*runtime_abort_hook)(void);   /* graphics layer diagnostics printed before the stack (nvn_queue_order.inc's event ring) */
 static void abort_report(int num) {
- (void)num;void *frames[64];int n=backtrace(frames,64);if(runtime_abort_hook)runtime_abort_hook();write(2,"[totk] host abort, call stack:\n",31);backtrace_symbols_fd(frames,n,2);
- signal(SIGABRT,SIG_DFL);raise(SIGABRT);
+ (void)num;crash_log_begin("abort");void *frames[64];int n=backtrace(frames,64);if(runtime_abort_hook)runtime_abort_hook();write(2,"[totk] host abort, call stack:\n",31);backtrace_symbols_fd(frames,n,2);
+ crash_log_end();signal(SIGABRT,SIG_DFL);raise(SIGABRT);
 }
 #if !TARGET_OS_IPHONE
 #include <limits.h>
@@ -631,7 +675,7 @@ int main(int argc,char **argv) {
  if(strcmp(argv[2],"boot"))setenv("TOTK_PROBE_GPU","1",1);   /* standalone probes submit GPU work; the game does not unless TOTK_GPU_ALLOW_SUBMIT=1 */
  else unsetenv("TOTK_PROBE_GPU");need(sysconf(_SC_PAGESIZE)==0x4000,"expected 16KB Apple pages");
  struct sigaction a={0};a.sa_sigaction=crash;a.sa_flags=SA_SIGINFO|SA_ONSTACK;sigemptyset(&a.sa_mask);
- sigaction(SIGSEGV,&a,NULL);sigaction(SIGBUS,&a,NULL);sigaction(SIGILL,&a,NULL);sigaction(SIGTRAP,&a,NULL);
+ crash_log_start();sigaction(SIGSEGV,&a,NULL);sigaction(SIGBUS,&a,NULL);sigaction(SIGILL,&a,NULL);sigaction(SIGTRAP,&a,NULL);
  {struct sigaction ab={0};ab.sa_handler=abort_report;ab.sa_flags=SA_ONSTACK;sigemptyset(&ab.sa_mask);sigaction(SIGABRT,&ab,NULL);}
  for(unsigned i=0;i<8;i++)need(pthread_key_create(&runtime_keys[i],NULL)==0&&runtime_keys[i]!=0,"allocate Darwin key");
  runtime_hle_stack_init((uint64_t)runtime_keys[4]*8);
@@ -639,6 +683,11 @@ int main(int argc,char **argv) {
  load_tables();
  for(unsigned i=0;i<NM;i++)map_module(&modules[i],argv[1]);
  for(unsigned i=0;i<NM;i++)relocate(&modules[i]);
+ for(unsigned i=0;i<NM;i++)if(modules[i].interposed)fprintf(stderr,"[loader] %s: %u references bound to an earlier module's definition, as rtld binds them (first: %s)\n",
+  modules[i].name,modules[i].interposed,modules[i].first_interposed);
+#if !TARGET_OS_IPHONE
+ if(!getenv("TOTK_EXPORT_IOS"))redirect_fs_bodies();   /* not into exported code: the targets are this process's */
+#endif
  for(unsigned i=0;i<NM;i++)if(!strcmp(modules[i].name,"main"))runtime_game_patches(&modules[i]);
 #if !TARGET_OS_IPHONE
  if(!strcmp(argv[2],"export-ios")){const char *out=getenv("TOTK_EXPORT_IOS");need(out!=NULL,"export-ios needs TOTK_EXPORT_IOS=<dir>");export_ios_text(argv[1],out);return 0;}

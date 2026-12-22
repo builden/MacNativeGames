@@ -184,7 +184,7 @@ def step_environment(work, python, logs):
     venv = work / 'venv'
     if not (venv / 'bin/python').exists():
         say('1. Python environment for the build tools')
-        run([python, '-m', 'venv', venv], logs / 'venv.log')
+        run([python, '-m', 'venv', '--clear', venv], logs / 'venv.log')
     run([venv / 'bin/python', '-m', 'pip', 'install', '-q', '-r', GAME_DIR / 'requirements.txt'], logs / 'pip.log')
     probe = subprocess.run([venv / 'bin/python', '-c', 'import compression.zstd'], capture_output=True)
     if probe.returncode:
@@ -421,7 +421,7 @@ def data_bundle(work, logs):
     (tmp / 'Contents/Info.plist').write_bytes(plistlib.dumps(dict(
         CFBundleIdentifier=f'{BUNDLE_ID}.data.{VERSION}', CFBundleName='Game data', CFBundlePackageType='BNDL',
         CFBundleShortVersionString=EXPECTED['display_version'], CFBundleVersion='1')))
-    run(['codesign', '--force', '--sign', '-', tmp], logs / 'sign-data.log')
+    run(['codesign', '--force', '--sign', '-', tmp], logs / 'sign-data.log')   # nested: not the app (a bundle in Contents/Helpers)
     run(['codesign', '--verify', '--strict', tmp], logs / 'verify-data.log')
     stamp.unlink(missing_ok=True)
     if bundle.exists():
@@ -431,8 +431,18 @@ def data_bundle(work, logs):
     return bundle
 
 
+def seal_problem(app):
+    """None when the app's own seal verifies, else what codesign said, its first lines on one line (build_app.seal_problem;
+    the site's report 115 said only that a seal did not verify)."""
+    done = subprocess.run(['codesign', '--verify', '--strict', '-v', app], capture_output=True, text=True, errors='replace')
+    if done.returncode == 0:
+        return None
+    said = [line.strip() for line in (done.stderr + done.stdout).splitlines() if line.strip()]
+    return '; '.join(said[:6]) or f'codesign exit {done.returncode}, nothing printed'
+
+
 def app_seal_valid(app):
-    return subprocess.run(['codesign', '--verify', '--strict', app], capture_output=True).returncode == 0
+    return seal_problem(app) is None
 
 
 def keep_game_data(new, old):
@@ -472,7 +482,8 @@ def install_app(new, out):
     are deleted in the background."""
     kept = out.exists() and keep_game_data(new, out)
     if not kept and not app_seal_valid(new):
-        raise BuildError(f'{new}: the new app\'s signature does not verify (codesign --verify --strict); the installed app is unchanged')
+        raise BuildError(f'{new}: the new app\'s signature does not verify (codesign --verify --strict: '
+                         f'{seal_problem(new) or "it verified when asked again"}); the installed app is unchanged')
     leftovers = sorted(out.parent.glob(f'{glob.escape(out.name)}.replaced-*'))
     if out.exists():
         old = out.with_name(f'{out.name}.replaced-{os.getpid()}')
@@ -544,18 +555,26 @@ def step_app(work, out, logs):
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(os.path.relpath(tmp / 'Contents/Helpers' / bundle.name / 'Contents/Resources/romfs.bin', link.parent))
     clone(work / 'build/app-launcher', tmp / f'Contents/MacOS/{EXECUTABLE}')
+    sys.path.insert(0, str(GAME_DIR.parents[1]))
+    from tools.port_app import bundle as port_bundle
     info = dict(CFBundleDevelopmentRegion='en', CFBundleExecutable=EXECUTABLE, CFBundleIdentifier=BUNDLE_ID, CFBundleName=APP_NAME,
                 CFBundleDisplayName=APP_NAME, CFBundlePackageType='APPL', CFBundleShortVersionString=EXPECTED['display_version'],
                 CFBundleVersion=EXPECTED['display_version'], LSMinimumSystemVersion='26.0', NSHighResolutionCapable=True,
                 LSApplicationCategoryType='public.app-category.action-games', LSSupportsGameMode=True,
-                GCSupportsControllerUserInteraction=True)
+                GCSupportsControllerUserInteraction=True,
+                # what made the app, as build_app.record_update_source writes it: a rebuild without --work (MNG Launcher,
+                # build_app.default_work) reuses this work folder
+                **port_bundle.update_record(work.resolve(), GAME_DIR.parents[1]))
     icon = work / 'build/AppIcon.icns'
     if icon.exists():
         clone(icon, tmp / 'Contents/Resources/AppIcon.icns')
         info['CFBundleIconFile'] = 'AppIcon'
     (tmp / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     (tmp / 'Contents/PkgInfo').write_bytes(b'APPL????')
-    run(['codesign', '--force', '--sign', '-', tmp], logs / 'sign-app.log')   # a failed seal leaves the installed app alone
+    # the bundle ID as the designated requirement (build_app.sign_app): macOS keeps the player's "removable volume" answer
+    # across builds, which an ad hoc signature's code hash does not (tests/test_app_signature_requirement.py)
+    run(['codesign', '--force', '--sign', '-', f'-r=designated => identifier "{BUNDLE_ID}"', tmp],
+        logs / 'sign-app.log')   # a failed seal leaves the installed app alone
     old_binary = out / 'Contents/Resources/totk/build/totk-native'
     notified = 0
     while old_binary.is_file():   # replacing the resources of a running game is not safe: wait for it to close
@@ -619,7 +638,7 @@ def main(argv):
     step_dlc(work, py, a.dlc and a.dlc.expanduser().resolve(), keys, logs)
     say(f'7. app: assembling {out}')
     step_app(work, out, logs)
-    run([LSREGISTER, '-f', out], logs / 'register-app.log')
+    subprocess.run([LSREGISTER, '-f', out], check=False)   # the app is built either way (build_app.register_app)
     say('7. app: macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
     r = subprocess.run([out / f'Contents/MacOS/{EXECUTABLE}', '--check'], capture_output=True, text=True, timeout=1800)
     if r.returncode:

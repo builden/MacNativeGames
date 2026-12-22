@@ -6,6 +6,7 @@
 static void screenshot_picture(void (^cb)(CGImageRef img));   /* the renderer's frame: this probe's small image */
 #define TOTK_SCREENSHOT_PICTURE screenshot_picture
 #include "../../runtime/frontend.m"
+#include "../cheats/stubs.h"   /* the 金手指 page without the cheat engine */
 #include <time.h>
 
 /* The renderer's next frame, for screenshot.h: this probe has none, so each request is a small image of its own (one per
@@ -42,8 +43,11 @@ static int heldInput[128];
 void runtime_input_key(unsigned code,int down){lastInputCode=code;if(code<128)heldInput[code]=down;if(down)inputDown++;else inputUp++;}
 void runtime_input_clear(void){}
 void runtime_input_clear_window(void){inputClears++;memset(heldInput,0,sizeof heldInput);}
+uint8_t runtime_phone_rumble(void) { return 0; }
 #ifndef FRONTEND_REAL_GAMEPAD
 void runtime_gamepad_start(void){}
+MNGPhoneMotion runtime_phone_motion(void) { return 0; }
+void runtime_phone_pad_set(int seat, const uint8_t *sample){(void)seat;(void)sample;}
 void runtime_dsu_settings(RuntimeDSUSettings *out){*out=(RuntimeDSUSettings){.endpoint="127.0.0.1:26760"};}
 void runtime_dsu_status(RuntimeDSUStatus *out){*out=(RuntimeDSUStatus){0};}
 int runtime_dsu_apply(const RuntimeDSUSettings *settings){(void)settings;return 0;}
@@ -176,6 +180,9 @@ int runtime_aspect_set_ratio(float r){(void)r;return 0;}
 float runtime_aspect_ratio(void){return 0;}
 float runtime_aspect_start(void){return 0;}
 int runtime_output_native(int mode,unsigned *w,unsigned *h){(void)mode;(void)w;(void)h;return 0;}
+int runtime_output_canvas_max(unsigned *w,unsigned *h){(void)w;(void)h;return 0;}   /* 自适应窗口分辨率 (game_patches*.c): no canvas here */
+int runtime_output_canvas_set(unsigned w,unsigned h){(void)w;(void)h;return 0;}
+uint64_t runtime_output_size_current(void){return 0;}
 #ifndef FRONTEND_REAL_GAMEPAD
 int runtime_gamepad_type_set(int type){return type;}
 #endif
@@ -184,6 +191,9 @@ int runtime_mouse_set(int on){return on;}
 int runtime_mouse_sensitivity(void){return 50;}
 int runtime_mouse_sensitivity_locked(void){return 0;}
 void runtime_mouse_sensitivity_set(int sensitivity){(void)sensitivity;}
+int runtime_l2_deadzone(void){return 10;}
+int runtime_l2_deadzone_locked(void){return 0;}
+void runtime_l2_deadzone_set(int percent){(void)percent;}
 #endif
 static int fixtureFrameLimit;
 void nvn_fps_lock_set(int fps){fixtureFrameLimit=fps;}
@@ -203,11 +213,20 @@ void runtime_feedback_choose(int gyro,int on){(void)gyro;(void)on;}
 int runtime_rumble_gain_locked(void){return 0;}
 float runtime_rumble_gain(void){return 1;}
 void runtime_rumble_gain_set(float gain){(void)gain;}
+int runtime_haptics_available(void){return 0;}
+int runtime_haptics_locked(void){return 0;}
+int runtime_haptics_choice(void){return 0;}
+void runtime_haptics_choose(int on){(void)on;}
+int runtime_moves_available(void){return 0;}
+int runtime_moves_locked(void){return 0;}
+int runtime_moves_choice(void){return 0;}
+void runtime_moves_choose(int on){(void)on;}
 int runtime_triggers_available(void){return 0;}
 int runtime_triggers_locked(void){return 0;}
 int runtime_triggers_choice(void){return 0;}
 void runtime_triggers_choose(int on){(void)on;}
 void runtime_triggers_release(void){fprintf(stderr,"[probe] triggers released\n");}   /* the window's close lets the DualSense go */
+void mtl_pipeline_archive_quit(void){fprintf(stderr,"[probe] pipeline lists drained\n");}   /* nvn_mtl.m: the device list's queued rows */
 void runtime_cloud_save_quit(void){}   /* the window's close uploads a save not in the sync folder yet (runtime/cloud_save.m) */
 int fps_overlay_value(void){return 0;}   /* the HUD's FPS graph (PR #940) */
 
@@ -302,6 +321,7 @@ int main(int argc,char **argv){
   window.contentView=[[TOTKInputView alloc] initWithFrame:window.contentView.bounds];
   [window makeFirstResponder:window.contentView];
   front_install_menu();
+  phone_install_menu();
   [NSApp finishLaunching];
   if(mode==4){probe_command_input();return 0;}
   if(mode==5){probe_screenshot_generations();return 0;}
@@ -312,6 +332,11 @@ int main(int argc,char **argv){
   }
   if(mode==3){
    NSMenu *app=NSApp.mainMenu.itemArray[0].submenu;
+   NSMenuItem *phone=[app itemWithTitle:phone_text(@"手机手柄…", @"Phone Controller…")];
+   if(![phone.keyEquivalent isEqual:@"g"] || phone.keyEquivalentModifierMask!=(NSEventModifierFlagCommand|NSEventModifierFlagShift))
+       runtime_fail("phone controller menu missing");
+   MNGPhone *controller=phone.target;
+   if(controller!=phone_controller() || controller.server.listener || !controller.stopItem.hidden)runtime_fail("phone controller must start disabled");
    NSMenuItem *settings=app.itemArray[0];
    if(![settings.keyEquivalent isEqualToString:@","]||settings.action!=@selector(openSettings:))runtime_fail("native settings menu missing");
    [NSApp sendAction:settings.action to:settings.target from:settings];

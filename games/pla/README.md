@@ -6,7 +6,7 @@ folder (`runtime/`, `third_party/d2r`, `third_party/d2r_gfx`, `prebuilt/`, `scri
 another game and nothing here reads another game's folder; where each copy came from is recorded in
 [third_party/COPIES.md](third_party/COPIES.md). What was found, done and broken on the way: [CHANGELOG.md](CHANGELOG.md).
 
-You must own the game: use your own card image and the `prod.keys` dumped from your own Switch. Nothing from the game
+You must own the game: use your own card image and your own keys file. Nothing from the game
 is in this repository; `PLA_build/` (the work folder) is ignored by git.
 
 ## Inputs
@@ -14,6 +14,24 @@ is in this repository; `PLA_build/` (the work folder) is ignored by git.
 One card image (XCI) holding **base and update Program NCAs** — base `01001F5010DFA000` (1.0.0) and update
 `01001F5010DFA800` (**1.1.1**, the game's final version). The code always comes from the update; its main build ID
 `AEE8F150DDA1B5A838806E1A5EA6827AD9F3C51E0` is pinned in `assets/expected-v1.1.1.json` and re-checked on every build.
+
+Or the base game (XCI or NSP, 1.0.0) and its 1.1.1 update NSP as two files: `scripts/merge_romfs.py --update-file`
+reads the update's Program NCA from the second file.
+
+## One command (MNG Launcher)
+
+`build.py` runs every step below in order, in the work folder, each skipped when its verified output is there, and
+writes the app as `<name>.app.partial` beside the one asked for, which takes its place only when complete (signed with
+its bundle ID as the designated requirement; `Info.plist` records `MNGSourceRepo`, `MNGWorkFolder`, `MNGBuildPython`):
+
+```sh
+python3 games/pla/build.py "<card>.xci" -k /path/to/my-keys --work "$WORK" -o "/path/to/apps/Pokemon Legends Arceus.app"
+python3 games/pla/build.py "<base>.nsp" -k /path/to/my-keys --update "<1.1.1 update>.nsp" --work "$WORK" -o "<app>"
+```
+
+`--firmware <NCA folder>` or `--shared-fonts <folder>` add the system shared fonts the runtime falls back to when macOS's
+Arial Unicode is missing (`runtime/shared_font.c`); they are not needed otherwise. `requirements.txt` holds what the build
+needs; `requirements-dev.txt` adds `unicorn` for `third_party/d2r/equiv.py` (checking the rewrite, not building).
 
 ## Build and play
 
@@ -23,11 +41,11 @@ Use an external work folder and a separate, new app path; all generated files mu
 ```sh
 WORK=/absolute/path/outside/the/checkout/PLA_build
 PY=/absolute/path/to/venv/bin/python
-"$PY" scripts/extract_exefs.py "<card>.xci" --keys /path/to/prod.keys --title 01001F5010DFA000 --update-title 01001F5010DFA800 --update --output "$WORK/extracted/v1101/exefs"
+"$PY" scripts/extract_exefs.py "<card>.xci" --keys /path/to/my-keys --title 01001F5010DFA000 --update-title 01001F5010DFA800 --update --output "$WORK/extracted/v1101/exefs"
 # Extract the base separately, retaining the update manifest above.
-"$PY" scripts/extract_exefs.py "<card>.xci" --keys /path/to/prod.keys --title 01001F5010DFA000 --update-title 01001F5010DFA800 --output "$WORK/extracted/base/exefs"
-"$PY" scripts/extract_romfs.py --keys /path/to/prod.keys --title 01001F5010DFA000 --update-title 01001F5010DFA800 --manifest "$WORK/extracted/base/extraction-manifest.json" --output "$WORK/extracted/v1101/romfs-base"
-"$PY" scripts/merge_romfs.py "<card>.xci" --keys /path/to/prod.keys --title 01001F5010DFA000 --update-title 01001F5010DFA800 --base-romfs "$WORK/extracted/v1101/romfs-base/romfs.bin" --output "$WORK/extracted/v1101/romfs"
+"$PY" scripts/extract_exefs.py "<card>.xci" --keys /path/to/my-keys --title 01001F5010DFA000 --update-title 01001F5010DFA800 --output "$WORK/extracted/base/exefs"
+"$PY" scripts/extract_romfs.py --keys /path/to/my-keys --title 01001F5010DFA000 --update-title 01001F5010DFA800 --manifest "$WORK/extracted/base/extraction-manifest.json" --output "$WORK/extracted/v1101/romfs-base"
+"$PY" scripts/merge_romfs.py "<card>.xci" --keys /path/to/my-keys --title 01001F5010DFA000 --update-title 01001F5010DFA800 --base-romfs "$WORK/extracted/v1101/romfs-base/romfs.bin" --output "$WORK/extracted/v1101/romfs"
 for m in sdk subsdk0 subsdk1 main; do
   DM_RULESET=native DM_PRIVATE_GATES=0 "$PY" third_party/d2r/patch_nso.py "$WORK/extracted/v1101/exefs/$m" "$WORK/rewritten/v1101" "$m"
 done

@@ -18,7 +18,7 @@ def main():
         return
     with tempfile.TemporaryDirectory(prefix='tomodachi-tests-') as temporary:
         out = Path(temporary)
-        common = ['xcrun', 'clang', '-Iruntime']
+        common = ['xcrun', 'clang', '-DGAME_TOMODACHI=1', '-Iruntime']
         for name, sources, flags in [
             ('compat-patches', ['tests/test_tomodachi_compat_patches.c','runtime/game_patches.c'], []),
             ('fs-proxy', ['tests/test_tomodachi_fs_proxy.c'], []),

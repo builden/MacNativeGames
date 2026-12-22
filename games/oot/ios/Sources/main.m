@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#include "../../runtime/exit_reason.h"   /* every way out says why */
 #import <AVFAudio/AVFAudio.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <GameController/GameController.h>
@@ -115,6 +116,7 @@ static void cloud_folder_apply(void) {
 /* Key 1's settings panel is Mac only (runtime/frontend.m). */
 void runtime_settings_toggle(void) {}
 void runtime_settings_page(int page) { (void)page; }
+void runtime_settings_press(int n) { (void)n; }
 #if !TARGET_OS_VISION
 static void apply_display_settings(void);   // below, next to the pane helpers it uses
 #endif
@@ -746,7 +748,7 @@ static void apply_settings(void) {
     unsetenv("TOTK_AUTOLOAD");
     chdir(docs.fileSystemRepresentation);
     const char *probe = getenv("TOTK_IOS_PROBE");
-    if (probe && strncmp(probe, "probe", 5)) { fprintf(stderr,"invalid TOTK_IOS_PROBE\n"); abort(); }
+    if (probe && strncmp(probe, "probe", 5)) { mng_abort("exit-ios-probe", "an invalid TOTK_IOS_PROBE: %s", probe); }
     host_argv[0] = strdup("TOTK"); host_argv[1] = strdup(res.fileSystemRepresentation); host_argv[2] = strdup(probe ? probe : "boot");
     return YES;   // the window is made when the window scene connects (TOTKSceneDelegate)
 }

@@ -16,7 +16,7 @@
 - 一个 `.nup` 文件；或者
 - 一个导出目录，里面有 `base/` 和 `updates/131072/`（各自带 `exefs/` 和 `romfs/`）。
 
-打包会按 `expected-v131072.json` 核对游戏代码和数据，别的版本会被拒绝。不需要 `prod.keys`：导出的文件已经解密。
+打包会按 `expected-v131072.json` 核对游戏代码和数据，别的版本会被拒绝。不需要 密钥文件：导出的文件已经解密。
 
 **系统字体**（可选）：导出的游戏里没有，也不需要你提供。不给 `--shared-fonts` 时，打包会在每台 Mac 上下载一次开源的 Noto 字体（SIL OFL 1.1，约 50 MB，按 SHA-256 核对）来用。如果以前用本仓库打包过《王国之泪》或《旷野之息》，也可以用它们留下的字体：`--shared-fonts "<…/TOTK_build/totk/extracted/firmware/shared-fonts>"`（或 `BotW_build/botw/...`）。第一次打包后工作目录会保留字体。
 
@@ -73,7 +73,7 @@ python3.14 build_app.py "<导出目录>" --shared-fonts "<…/TOTK_build/totk/ex
 
 ## 第一次启动
 
-在访达里打开 App。游戏和主机上一样，先播标题视频和开场。按数字键 **1** 打开设置面板（分辨率、放大方式、锁帧、补帧，见 [README](../README.md#settings)）。第一次到一个新地方，如果有还没被玩家记录过的管线，现场建管线时会短暂卡一下。
+在访达里打开 App。游戏和主机上一样，先播标题视频和开场。按数字键 **1** 打开设置面板（分辨率、自适应窗口分辨率、锁帧、补帧，见 [README](../README.md#settings)）。第一次到一个新地方，如果有还没被玩家记录过的管线，现场建管线时会短暂卡一下。
 
 ## 更新 App
 
@@ -94,7 +94,7 @@ python3.14 build_app.py "<导出目录>" --shared-fonts "<…/TOTK_build/totk/ex
 |---|---|
 | `unsupported or damaged original ExeFS`、`RomFS is not update 131072: missing … / different …` | 不是 v131072 更新，或导出文件损坏：重新导出游戏。RomFS 按文件逐个核对，报错会列出是哪些文件；清单里没有的多余文件不算错（同一个 131072 的两份导出可能差几个文件）。 |
 | `… compute pipeline(s) could not be built on this Mac (…)` | 这台 Mac 的 Metal 编译器编不过报错里列出的着色器（Apple M5 + macOS 26.6.2 上见过，#2070）。有系统更新就先更新再打包；仍然失败的话，开 issue 附上着色器键和报错指出的 `logs/compute-pipelines.log` 里的那几行。 |
-| `use the complete original update 131072 in the dump/NUP`、`leave out --update, --dlc and --mod` | 只给 `.nup` 或导出目录，它已经包含更新。 |
+| `use the complete original update 131072 in the dump/NUP`、`leave out --update and --dlc` | 只给 `.nup` 或导出目录，它已经包含更新。（`--mod <文件夹>` 会合进代码模组 `exefs/` 里的补丁；MNG Launcher 的模组页会替你做。） |
 | `pass --shared-fonts with the six verified firmware fonts` | 源码是旧版：`git pull`（或重新下载 ZIP）后再运行同一条命令；新版没给字体时会用开源字体。 |
 | `--shared-fonts <目录>: …` | 那个目录不是本仓库打包留下的 6 个字体：去掉 `--shared-fonts`，用开源字体。 |
 | `does not match its pinned SHA-256`（`[deps]` 开头的行） | 下载中断或内容变了：再运行同一条命令；还是这样就开 issue 并贴上这一行。 |

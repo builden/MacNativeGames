@@ -1,5 +1,6 @@
 /* Horizon services reached by the current TOTK startup. Unknown operations fail. */
 #include "runtime.h"
+#include "exit_reason.h"   /* every way out says why */
 #include <TargetConditionals.h>
 #include "ipc.h"
 #include <mach/mach.h>
@@ -18,6 +19,7 @@
 #include <errno.h>
 #include <limits.h>
 #include "output_memory.h"   /* HEAP_CAP / LOW_SIZE from the application pool */
+#include "guest_window.h"   /* where stack + heap and the alias region go, in either order */
 
 #include <time.h>
 #include <unistd.h>
@@ -113,19 +115,21 @@ static uint64_t app_pool(void){static uint64_t v;if(!v){const char *e=getenv("TO
 /* TOTK: application memory pool reported to the game (default: retail 3.2 GiB, or 6.8 GiB as in an emulator's 8 GB DRAM mode with TOTK_DRAM_8GB; TOTK_OUTPUT_RES adds what its HeapDef overlay gives the texture heaps) */
 #define ALIAS_START ((uintptr_t)alias_space)
 #define STACK_START ((uintptr_t)low_space+STACK_OFF)
-#define ASLR_START ((uintptr_t)low_space)
+#define ASLR_START guest_first(low_space,alias_space)   /* the lower of the two: the alias region can lie below */
 #if TARGET_OS_IPHONE
-#define ASLR_SIZE (ALIAS_START+ALIAS_SIZE-(uintptr_t)low_space)   /* iOS: everything the process can map ends far below 2^39 */
+#define ASLR_SIZE (ALIAS_START+ALIAS_SIZE-ASLR_START)   /* iOS: everything the process can map ends far below 2^39 */
 #else
-#define ASLR_SIZE (GUEST_ADDRESS_LIMIT-(uintptr_t)low_space)
+#define ASLR_SIZE (GUEST_ADDRESS_LIMIT-ASLR_START)
 #endif
 static uint8_t *reserve_fixed(uint64_t at,uint64_t size){
  mach_vm_address_t a=at;   /* FIXED without OVERWRITE: fails instead of replacing an existing mapping */
  return mach_vm_map(mach_task_self(),&a,size,0,VM_FLAGS_FIXED,MEMORY_OBJECT_NULL,0,FALSE,VM_PROT_NONE,VM_PROT_ALL,VM_INHERIT_DEFAULT)==KERN_SUCCESS?(uint8_t *)(uintptr_t)a:NULL;
 }
 #define GUEST_ALIGN (2ULL<<20)
-/* Reserve size bytes in a free gap (2 MiB aligned). The end of the map is
-   not reported, so the last gap is only tried; FIXED fails there with KERN_NO_SPACE when it reaches past the end. */
+#if TARGET_OS_IPHONE
+/* iOS: reserve size bytes in a free gap (2 MiB aligned) from 4 GiB. The end of the map is
+   not reported, so the last gap is only tried; FIXED fails there with KERN_NO_SPACE when it reaches past the end.
+   macOS places stack + heap and the alias region through guest_window.h. */
 static uint8_t *reserve_in_gap_from(uint64_t size,int log,uint64_t prev){
  for(;;){
   mach_vm_address_t r=prev;mach_vm_size_t rsize=0;vm_region_basic_info_data_64_t info;mach_msg_type_number_t n=VM_REGION_BASIC_INFO_COUNT_64;mach_port_t obj=MACH_PORT_NULL;
@@ -138,13 +142,8 @@ static uint8_t *reserve_in_gap_from(uint64_t size,int log,uint64_t prev){
   prev=r+rsize;
  }
 }
-static uint8_t *reserve_in_gap(uint64_t size,int log){
-#if TARGET_OS_IPHONE
- return reserve_in_gap_from(size,log,1ULL<<32);
-#else
- return reserve_in_gap_from(size,log,LOW_SEARCH_FROM);
+static uint8_t *reserve_in_gap(uint64_t size,int log){return reserve_in_gap_from(size,log,1ULL<<32);}
 #endif
-}
 /* An iOS process cannot swap anonymous guest pages to disk. NS2's retail heap
    grows beyond a 6 GB phone's RAM even before its first world draw. A shared
    file mapping preserves the guest's addresses and bytes while letting Darwin
@@ -256,7 +255,11 @@ static void memory_init(void) {
  if(!low_space){reserve_in_gap(UINT64_MAX,1);runtime_fail("reserve guest stack, heap and alias regions");}
  alias_space=low_space+LOW_SIZE;
 #else
- alias_space=reserve_fixed(ALIAS_SPACE_AT,ALIAS_SIZE);
+ if(getenv("TOTK_MEM_MAP"))guest_window_map(LOW_SEARCH_FROM,GUEST_ADDRESS_LIMIT,"before placing");
+ /* TOTK_MEM_PLACE=below (tests): skip the layouts above and put the alias region under stack + heap, as the last way
+    below does when nothing fits above */
+ const char *place=getenv("TOTK_MEM_PLACE");int order=place&&!strcmp(place,"below")?GUEST_ALIAS_BELOW:GUEST_ALIAS_EITHER;
+ if(order==GUEST_ALIAS_EITHER)alias_space=reserve_fixed(ALIAS_SPACE_AT,ALIAS_SIZE);
  if(alias_space)for(uint64_t at=LOW_SEARCH_FROM;at+LOW_SIZE<=ALIAS_SPACE_AT&&!low_space;at+=1ULL<<30)low_space=reserve_fixed(at,LOW_SIZE);
  if(!low_space){
   /* macOS 27: the shared cache fills 0x1_8000_0000..0xF_C000_0000 and the system reserves ~24 GiB at a random place in
@@ -265,29 +268,22 @@ static void memory_init(void) {
   if(alias_space)mach_vm_deallocate(mach_task_self(),(mach_vm_address_t)(uintptr_t)alias_space,ALIAS_SIZE);
   alias_space=NULL;
   uint64_t want=alias_requested(),least=getenv("TOTK_ALIAS_GIB")?want:(8ULL<<30);
-  for(uint64_t g=want;!low_space;g-=4ULL<<30){
+  for(uint64_t g=want;!low_space&&order==GUEST_ALIAS_EITHER;g-=4ULL<<30){
    for(uint64_t at=LOW_SEARCH_FROM;at+LOW_SIZE+g<=GUEST_ADDRESS_LIMIT&&!low_space;at+=1ULL<<30)
     if((low_space=reserve_fixed(at,LOW_SIZE+g)))alias_len=g;
    if(g<least+(4ULL<<30))break;
   }
+  /* The free space can be pieces no one of which holds stack + heap and the alias region together (macOS 27 leaves
+     two or three; guest_window.h): place the two apart, the alias region above stack + heap at any size from want
+     down to least, and below it only when none fits above (Horizon randomizes that order too). */
   if(!low_space){
-   /* ASLR can leave only ~13 GiB holes, or a 14 GiB hole missed by the old
-      1 GiB stride. Preserve successful layouts; only a previously failing
-      startup queries exact gaps, then tries separate stack/heap and alias
-      reservations (already supported by the original fixed layout). */
-   for(uint64_t g=want;!low_space;g-=4ULL<<30){
-    if((low_space=reserve_in_gap(LOW_SIZE+g,0))){alias_space=low_space+LOW_SIZE;alias_len=g;break;}
-    /* Keep low below alias: GetInfo's ASLR span and QueryMemory use that order,
-       including an explicit TOTK_ALIAS_GIB smaller than LOW_SIZE. */
-    uint8_t *separate_low=reserve_in_gap(LOW_SIZE,0);
-    if(separate_low){
-     if((alias_space=reserve_in_gap_from(g,0,(uintptr_t)separate_low+LOW_SIZE))){low_space=separate_low;alias_len=g;break;}
-     mach_vm_deallocate(mach_task_self(),(mach_vm_address_t)(uintptr_t)separate_low,LOW_SIZE);
-    }
-    if(g<least+(4ULL<<30))break;
+   if(!guest_place_apart(LOW_SEARCH_FROM,GUEST_ADDRESS_LIMIT,LOW_SIZE,want,least,4ULL<<30,order,&low_space,&alias_space,&alias_len)){
+    fprintf(stderr,"[totk-mem] no room: stack + heap need %#llx bytes in one gap and the alias region %llu..%llu GiB in another\n",(unsigned long long)LOW_SIZE,(unsigned long long)(least>>30),(unsigned long long)(want>>30));
+    guest_window_map(LOW_SEARCH_FROM,GUEST_ADDRESS_LIMIT,"no room");
+    runtime_fail(getenv("TOTK_ALIAS_GIB")?"reserve guest stack, heap and the TOTK_ALIAS_GIB alias region below 2^39":"reserve guest stack, heap and alias regions below 2^39");
    }
+   fprintf(stderr,"[totk-mem] stack + heap and a %llu GiB alias region placed apart, the alias region %s\n",(unsigned long long)(alias_len>>30),(uintptr_t)alias_space<(uintptr_t)low_space?"below":"above");
   }
-  if(!low_space)runtime_fail(getenv("TOTK_ALIAS_GIB")?"reserve guest stack, heap and the TOTK_ALIAS_GIB alias region below 2^39":"reserve guest stack, heap and alias regions below 2^39");
   if(!alias_space)alias_space=low_space+LOW_SIZE;
  }
 #endif
@@ -295,10 +291,6 @@ static void memory_init(void) {
  fprintf(stderr,"[totk] guest layout: alias %#llx+%#llx stack %#llx+%#llx heap %#llx (cap %#llx)\n",(unsigned long long)ALIAS_START,ALIAS_SIZE,(unsigned long long)STACK_START,STACK_SIZE,(unsigned long long)(uintptr_t)heap,HEAP_CAP);
  mem_classes_start();
 }
-/* Scoped stack moves: independent host backing, copy back on unmap.
- * Logical accounting is 4 KiB; Darwin protections are rounded to 16 KiB.
- * The leading/trailing partial source pages cannot be isolated on this host.
- */
 static pthread_mutex_t memory_lock=PTHREAD_MUTEX_INITIALIZER;
 /* The game's memory in files on iOS (user 2026-11-10: "照 nxnative 做，只限 iOS"), after seedds/nxnative hle_svc.c and its
    docs/reference/memory.md "iOS ends the app once the guest's touched pages reach its memory limit" (b54968e7). Every page
@@ -379,7 +371,7 @@ static void *gf_thread(void *arg){
    if(imp<0||sec-imp_at>=10){imp=gf_free_important();imp_at=sec;}
    if(room<gf_min_free/2.0||imp-need<(double)gf_min_free){
     fprintf(stderr,"[totk-mem] 【红】guest file: %.1f GB free on its disk (%.1f with what the system can purge), %.1f GB of it still to be taken by dirty pages: under %.1f GB left, stopping the game\n",avail/G,imp/G,need/G,gf_min_free/G);
-    _exit(87);}
+    mng__fail(87,"exit-disk-low","the guest file\'s disk: %.1f GB free, %.1f GB of it still to be taken by dirty pages, under %.1f GB left",avail/G,need/G,gf_min_free/G);}
    if(!purge_told){purge_told=1;fprintf(stderr,"[totk-mem] guest file: %.1f GB free on its disk, less %.1f GB for dirty pages, is under %.1f GB, but %.1f GB with what the system can purge: going on (stopping under %.1f GB of it)\n",avail/G,need/G,gf_min_free/G,imp/G,gf_min_free/2.0/G);}
   }
   if(sec%10||lines>=360)continue;
@@ -469,36 +461,7 @@ static void gf_alias_open(uint64_t lo,uint64_t hi){(void)lo;(void)hi;}
 static void gf_alias_zero(void *a){memset(a,0,4096);}
 static void gf_heap_resized(uint64_t was,uint64_t now){(void)was;(void)now;}
 #endif
-typedef struct{uint64_t dst,src,size;} StackMap;static StackMap stack_maps[4096];static unsigned nstack_maps;
-static int overlaps(uint64_t a,uint64_t n,uint64_t b,uint64_t m){return a<b+m&&b<a+n;}
-static uint64_t stack_move(int unmap,uint64_t dst,uint64_t src,uint64_t size){
- if(!size||((dst|src|size)&4095))return 0xcc01;
- if(dst<STACK_START||size>STACK_SIZE||dst-STACK_START>STACK_SIZE-size)return 0xdc01;
- int inHeap=src>=(uintptr_t)heap&&size<=heap_size&&src-(uintptr_t)heap<=heap_size-size;
- uint64_t aliasStart=ALIAS_START;
- int inAlias=src>=aliasStart&&size<=ALIAS_SIZE&&src-aliasStart<=ALIAS_SIZE-size;
- if(!inHeap&&!inAlias)return 0xdc01;
- pthread_mutex_lock(&memory_lock);
- if(inAlias){unsigned first=(unsigned)((src-aliasStart)/4096);for(uint64_t i=0;i<size/4096;i++)if(!alias_pages[first+i]){pthread_mutex_unlock(&memory_lock);return 0xdc01;}}
-
- unsigned found=nstack_maps;for(unsigned i=0;i<nstack_maps;i++)if(stack_maps[i].dst==dst&&stack_maps[i].src==src&&stack_maps[i].size==size)found=i;
- uint64_t lo=dst&~0x3fffULL,hi=(dst+size+0x3fff)&~0x3fffULL;
- uint64_t slo=(src+0x3fff)&~0x3fffULL,shi=(src+size)&~0x3fffULL;
- if(unmap){
-  if(found==nstack_maps){pthread_mutex_unlock(&memory_lock);return 0xd401;}
-  if(shi>slo&&mprotect((void *)slo,shi-slo,PROT_READ|PROT_WRITE))runtime_fail("restore moved stack source");
-  memcpy((void *)src,(const void *)dst,size);stack_maps[found]=stack_maps[--nstack_maps];
-  for(uint64_t page=lo;page<hi;page+=0x4000){int used=0;for(unsigned i=0;i<nstack_maps;i++)if(overlaps(page,0x4000,stack_maps[i].dst,stack_maps[i].size))used=1;
-   if(!used&&mprotect((void *)page,0x4000,PROT_NONE))runtime_fail("decommit moved stack");}
- }else{
-  if(nstack_maps==4096){pthread_mutex_unlock(&memory_lock);return 0xd401;}
-  for(unsigned i=0;i<nstack_maps;i++)if(overlaps(dst,size,stack_maps[i].dst,stack_maps[i].size)||overlaps(src,size,stack_maps[i].src,stack_maps[i].size)){pthread_mutex_unlock(&memory_lock);return 0xdc01;}
-  if(mprotect((void *)lo,hi-lo,PROT_READ|PROT_WRITE))runtime_fail("commit moved stack");memcpy((void *)dst,(const void *)src,size);
-  if(shi>slo&&mprotect((void *)slo,shi-slo,PROT_NONE))runtime_fail("protect moved stack source");
-  stack_maps[nstack_maps++]=(StackMap){dst,src,size};
- }
- pthread_mutex_unlock(&memory_lock);return 0;
-}
+#include "stack_moves.h"   /* svcMapMemory, svcUnmapMemory: the stacks of the game's threads */
 static uint64_t alias_map(int unmap,uint64_t addr,uint64_t size){
  uint64_t start=ALIAS_START;
  if(!size||((addr|size)&4095))return 0xcc01;
@@ -705,16 +668,15 @@ void *runtime_override(const char *name) {
  void *opusms=runtime_ns2_opus_ms_override(name);if(opusms)return opusms;
  void *offline=runtime_offline_override(name);if(offline)return offline;
  #endif
- void *input=runtime_input_override(name);if(input)return input;void *font=runtime_font_override(name);if(font)return font;void *codec=runtime_codec_override(name);if(codec)return codec;void *movie=runtime_movie_override(name);if(movie)return movie;void *clock=runtime_time_override(name);if(clock)return clock;void *applet=runtime_applet_override(name);if(applet)return applet;void *swkbd=runtime_swkbd_override(name);if(swkbd)return swkbd;void *account=runtime_account_override(name);if(account)return account;void *fs=runtime_fs_override(name);if(fs)return fs;void *front=runtime_front_override(name);return front?front:runtime_gfx_override(name);
+ void *input=runtime_input_override(name);if(input)return input;void *font=runtime_font_override(name);if(font)return font;void *codec=runtime_codec_override(name);if(codec)return codec;void *movie=runtime_movie_override(name);if(movie)return movie;void *clock=runtime_time_override(name);if(clock)return clock;void *applet=runtime_applet_override(name);if(applet)return applet;void *swkbd=runtime_swkbd_override(name);if(swkbd)return swkbd;void *account=runtime_account_override(name);if(account)return account;void *fs=runtime_fs_override(name);if(fs)return fs;void *front=runtime_front_override(name);if(front)return front;void *gfx=runtime_gfx_override(name);return gfx?gfx:runtime_page_override(name);
 }
 void runtime_core_checkpoint(void);
-#ifdef GAME_BOTW
-/* Breath of the Wild (botw.md): the preemption point is also after every SVC. A thread the SVC woke competes for a core at
-   once (threads.c wake_queue); when it beats this one on this core, Horizon runs it before the SVC returns. */
+/* Check for pending core preemption on SVC exit as well as entry: totk_kick skips signalling an owner that is inside a
+   host function and marks preempt=1 instead; checking on SVC exit yields immediately when returning to guest code instead
+   of stalling the higher-priority waiter until its next 1 ms retry (same exit checkpoint BotW uses for wake_queue). */
 uint64_t runtime_svc_inner(unsigned num,uint64_t *r,const char *module,uint64_t offset);
 uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset){uint64_t v=runtime_svc_inner(num,r,module,offset);runtime_core_checkpoint();return v;}
 #define runtime_svc runtime_svc_inner
-#endif
 uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset) {
  runtime_core_checkpoint();
  // Successful SVCs occur several times per frame. Keep the detailed trace available
@@ -759,7 +721,7 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
   }
   r[0]=0;r[1]=value;return 0;
  }
- case 0x2c:case 0x2d:{uint64_t a=r[0],n=r[1];r[0]=alias_map(num==0x2d,a,n);
+ case 0x2c:case 0x2d:{uint64_t a=r[0],n=r[1];int away=runtime_core_away();r[0]=alias_map(num==0x2d,a,n);runtime_core_back(&away);
   if(getenv("TOTK_MEM_LOG"))fprintf(stderr,"[totk-mem] %sMapPhysicalMemory %#llx+%#llx -> %#llx alias=%#llx remaining=%#llx\n",num==0x2d?"Un":"",(unsigned long long)a,(unsigned long long)n,(unsigned long long)r[0],(unsigned long long)alias_bytes,(unsigned long long)(APP_POOL-runtime_image_bytes()-heap_size-alias_bytes));
   if(r[0])fprintf(stderr,"[totk] %sMapPhysicalMemory %#llx+%#llx failed %#llx (alias %#llx used, heap %#llx)\n",num==0x2d?"Un":"",(unsigned long long)a,(unsigned long long)n,(unsigned long long)r[0],(unsigned long long)alias_bytes,(unsigned long long)heap_size);return r[0];}
  case 0x04:case 0x05:r[0]=stack_move(num==5,r[0],r[1],r[2]);return r[0];
@@ -769,7 +731,7 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
   if(addr>=top-stack&&addr<top){base=top-stack;size=stack;state=0xb;perm=3;}
   else if(addr>=(uintptr_t)heap&&addr<(uintptr_t)heap+heap_size){base=(uintptr_t)heap;size=heap_size;state=5;perm=3;}
   else if(addr>=(uintptr_t)low_space&&addr<(uintptr_t)low_space+LOW_SIZE){base=(uintptr_t)low_space;size=LOW_SIZE;if(addr<(uintptr_t)heap){size=(uintptr_t)heap-base;}else{base=(uintptr_t)heap+heap_size;size=(uintptr_t)low_space+LOW_SIZE-base;}}
-  else if(addr>=(uintptr_t)low_space+LOW_SIZE&&addr<ALIAS_START){base=(uintptr_t)low_space+LOW_SIZE;size=ALIAS_START-base;state=0x10;perm=0;}   /* host-owned: Inaccessible */
+  else if(guest_between(addr,(uintptr_t)low_space,LOW_SIZE,ALIAS_START,ALIAS_SIZE,&base,&size)){state=0x10;perm=0;}   /* host-owned, between the two: Inaccessible */
   else if(!addr){base=0;size=ASLR_START;state=0;perm=0;}
   else if(runtime_module_query(addr,&base,&size,&state,&perm,&attr)){}
   else {state=3;perm=5;}
@@ -779,13 +741,7 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
    while(low>0&&alias_pages[low-1]==allocated)low--;while(high<sizeof(alias_pages)&&alias_pages[high]==allocated)high++;
    base=ALIAS_START+(uint64_t)low*4096;size=(uint64_t)(high-low)*4096;state=allocated?5:0;perm=allocated?3:0;
   }
-  for(unsigned i=0;i<nstack_maps;i++){
-   StackMap *m=&stack_maps[i];uint64_t end=m->dst+m->size,send=m->src+m->size;
-   if(addr>=m->dst&&addr<end){base=m->dst;size=m->size;state=0xb;perm=3;break;}
-   if(addr>=m->src&&addr<send){base=m->src;size=m->size;state=5;perm=0;attr=4;break;}
-   if(state==0){uint64_t oldEnd=base+size;if(end<=addr&&end>base)base=end;if(m->dst>addr&&m->dst<oldEnd)oldEnd=m->dst;size=oldEnd-base;}
-   else if(state==5){uint64_t oldEnd=base+size;if(send<=addr&&send>base)base=send;if(m->src>addr&&m->src<oldEnd)oldEnd=m->src;size=oldEnd-base;}
-  }pthread_mutex_unlock(&memory_lock);
+  stack_query(addr,&base,&size,&state,&perm,&attr);pthread_mutex_unlock(&memory_lock);
   struct {uint64_t base,size;uint32_t state,attr,perm,ipc,device,pad;} info={base,size,state,attr,perm,0,0,0};
   if(r[0])memcpy((void *)(uintptr_t)r[0],&info,sizeof(info));r[0]=0;r[1]=0;return 0;
  }

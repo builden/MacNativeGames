@@ -21,6 +21,10 @@ void dm_gfx_texdump_next(const char *path){(void)path;runtime_fail("unexpected t
 /* Key 1's settings panel (frontend.m) is not part of this probe. */
 void runtime_settings_toggle(void){}
 void runtime_settings_page(int page){(void)page;}
+#if defined(GAME_FEFW)
+#else
+void runtime_settings_press(int n){(void)n;}
+#endif
 int runtime_setting_word(const char *name,char *word,size_t size){(void)name;(void)word;(void)size;return 0;}   // no rumble.txt / gyro.txt
 void runtime_setting_save(const char *name,const char *word,const char *what){(void)name;(void)word;(void)what;}   // nothing is saved here
 void runtime_setting_remove(const char *name){(void)name;}
@@ -89,6 +93,10 @@ int main(int argc,char **argv){
     }else if(!strcmp(sc,"off")){
         runtime_autoload_save_file_opened("save:/slot_00/caption.sav");
         need(presses(1500)==0,"no presses when auto-load is off");checks++;
+        runtime_autoload_save_file_opened("save:/option.sav");
+        need(!runtime_save_opened(),"the title reads caption.sav and option.sav: no save opened yet");checks++;
+        runtime_autoload_save_file_opened("save:/slot_01/progress.sav");
+        need(runtime_save_opened(),"progress.sav opened: a save is loading, auto-load on or not");checks++;
     }else runtime_fail("unknown scenario");
     printf("{\"probe\":\"autoload\",\"scenario\":\"%s\",\"checks\":%d,\"ok\":true}\n",sc,checks);
     return 0;

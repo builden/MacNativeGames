@@ -25,7 +25,7 @@ keys and saves are never committed (see `.gitignore`).
 Inputs: one 9.8 GB XCI (`异界锁链-v1.0.1-….xci`, card image) holding **base and update Program NCAs** —
 base `6db3410b….nca` 10.34 GB (title `01007300020FA000`, code 1.0.0, cnmt version 0) and update `31735cd4….nca`
 195.8 MB (base title ID retained, Meta `01007300020FA800`, cnmt version 65536 = **1.0.1**, the game's final version).
-`prod.keys` from the same Switch. A community cheat file for 1.0.1 sits next to the dump; its folder name is the
+your keys file. A community cheat file for 1.0.1 sits next to the dump; its folder name is the
 build ID prefix it was made for, which is how the build ID below is cross-checked.
 
 Findings, each read from the dump:
@@ -613,7 +613,7 @@ relocations. `make prepare`, `make patches` (60fps 14 rows + res-1920x1080 9 row
 `make runtime` all ran clean; the rebuilt binary booted the title at 1920x1080 with both patches applied and MetalFX
 output upscaling 1920x1080 -> 3010x1686 at 0.74 ms/frame.
 
-**The app** (`make app GAME=<card> KEYS=<prod.keys>` then `make install`) puts Astral Chain.app in /Applications with
+**The app** (`make app GAME=<card> KEYS=<keys file>` then `make install`) puts Astral Chain.app in /Applications with
 the game's own icon, running the game from `AC_build` (no data is copied). Three launcher fixes were needed to make it
 usable for a player:
 
@@ -823,3 +823,23 @@ switching and is the intended fix.
 
 Status of the port, for the record: **community port, early** — playable at 60 fps with a 1080p internal resolution;
 interpolation and the 30 fps modes are still being worked on.
+
+### 2026-12-01: one command for MNG Launcher (`build.py`)
+
+`games/alc/build.py` takes the Launcher's arguments (`<game> -k <keys> [--update U] [--firmware F | --shared-fonts S]
+--work W -o <app>`) and runs the README's steps in order in the work folder, each skipped when its checked output is
+there: the 1.0.1 ExeFS (`extract_exefs.py --update`), `make rewrite` (new target: `patch_nso.py` with
+`DM_RULESET=native DM_PRIVATE_GATES=0`, sdk then main, the stage-1 settings), the base RomFS (`extract_exefs.py` +
+`extract_romfs.py`), `merge_romfs.py`, the shared fonts, `make shader-tools / prepare / patches / runtime / app`. Every
+pinned hash in `assets/expected-v1.0.1.json` is checked on the way (ExeFS, rewrite, base and merged RomFS); the base
+image (10 GB) is deleted once the merged one checks out. The app is made as `Astral Chain.app.partial`, records
+`MNGSourceRepo` / `MNGWorkFolder` / `MNGBuildPython` and is signed with `designated => identifier
+"org.macnativegames.alc"` (the Makefile's own signing line too; `SIGN=0` leaves it to build.py).
+
+Two changes on the way: `merge_romfs.py` takes the update as a second file (base NSP + update NSP, as well as one card
+image), checked on a synthetic base and update in `tests/test_alc_build.py` (real NCA3 headers, AES-CTR, a BKTR
+indirect / AES-CTR-Ex section, six IVFC levels); and `prepare_runtime.py` writes the shared-font rows relative to the
+work folder: they held the absolute path of the work folder that built the app, so a self-contained app (which carries
+the fonts in `Contents/Resources/work` and runs from there) still read them from that folder, and stopped at the
+character select once it was gone. Not run on real game files yet (none on this Mac).
+

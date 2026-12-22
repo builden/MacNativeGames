@@ -26,6 +26,10 @@ struct BuilderApp: App {
                 }
                 .environmentObject(model)
         }
+        // the size it opens at the first time (user 2026-12-04, a screenshot of the window as they had it: "launcher 默认大小
+        // 这么大"; its saved frame was 1280 x 1086 points); measured: the window opens at exactly this frame, title bar
+        // included (1280 x 1058 gave a 1058-point frame). macOS keeps the size a player sets after that
+        .defaultSize(width: 1280, height: 1086)
         .windowResizability(.contentMinSize)
         Settings { UsageStatsSettings() }   // MNG Launcher > Settings… (UsageStats.swift)
     }
@@ -61,6 +65,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)   // a bare executable (swift run) gets a Dock icon and focus too
         NSApp.activate(ignoringOtherApps: true)
         UsageStats.start()   // the day's report of active players, unless turned off (UsageStats.swift)
+        ErrorReports.start()   // build errors and game crashes to the site, at the start and every ten minutes (UsageStats.swift)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

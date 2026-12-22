@@ -68,6 +68,75 @@
 #define GAME_ADDR_0xe995c4 0xffffffffu
 #define GAME_ADDR_0x2aa4fa0 0xffffffffu
 #define GAME_ADDR_0x453f648 0xffffffffu
+#elif defined(GAME_TOTK2)
+/* Tears of the Kingdom, Nintendo Switch 2 Edition 1.4.3: the Switch 2 program 0400F2C0115B6001 (its main.npdm's program ID;
+   modules main, subsdk0 and sdk; NVN2) with the game's data and the upgrade pack's files in one RomFS. The third Switch 2
+   game (GAME_NS2) on this host, docs/ns2-port.md. None of TOTK's 1.x patch sites exist in this program: game_patches_ns2.c
+   replaces game_patches.c and it has no display patches yet (no sites found for it), so the game renders as it does. */
+#ifndef GAME_NS2
+#define GAME_NS2 1
+#endif
+#define GAME_TITLE_ID 0x0400f2c0115b6001ULL
+/* Its save data is the Switch 1 game's: main.npdm's file system access lists save data owner 0x0100f2c0115b6000 with read
+   and write (access 3) and Breath of the Wild's 0x01007ef00011e000 read only, never this program's own ID (fs_host.c). */
+#define GAME_SAVE_OWNER_ID 0x0100f2c0115b6000ULL
+/* main loads .nro/libPorterDll.Nin_Ounce_NVN2.nro.zs (porter::global, its online services library) through nn::ro at boot
+   and imports 29 of its functions: runtime/ro_host.c maps the module's verified rewrite (scripts/prepare_nro.py), and
+   main's imports of it bind at their first call (loader.c, lazy_bind.S). The only game of this runtime that loads one. */
+#define GAME_LOADS_NRO 1
+#define TOTK_GAME_VERSION "1.4.3"
+#define GAME_NAME "Tears of the Kingdom (Switch 2 Edition)"
+#define GAME_FOLDER "TOTK2"   /* ~/Library/Application Support/MacNativeGames/<GAME_FOLDER>: never the Switch 1 app's TOTK */
+#define GAME_LOG "totk2"
+#define GAME_INBOX_ID "totk2"   /* the shader inbox's id for this game (totk_contrib_upload.h) */
+#define TOTK_GAME_DIR "tk2"
+#define GAME_ADDR_0xe995c4 0xffffffffu
+#define GAME_ADDR_0x2aa4fa0 0xffffffffu
+#define GAME_ADDR_0x453f648 0xffffffffu
+#elif defined(GAME_BOTW2)
+/* Breath of the Wild, Nintendo Switch 2 Edition 1.9.0: the Switch 2 program 04007EF00011E001 (its main.npdm's program ID;
+   modules main, subsdk0 and sdk, the last two the ones of GAME_TOTK2; NVN2). The fourth Switch 2 game (GAME_NS2) on this
+   host, docs/ns2-port.md. None of GAME_BOTW's patch sites exist in this program: GAME_BOTW is not set, and
+   game_patches_ns2.c replaces game_patches_botw.c. */
+#ifndef GAME_NS2
+#define GAME_NS2 1
+#endif
+#define GAME_TITLE_ID 0x04007ef00011e001ULL
+/* Its save data is the Switch 1 game's: the only save data owner in main.npdm's file system access, with read and write
+   (access 3). Its app keeps its own copy under GAME_FOLDER (fs_host.c). */
+#define GAME_SAVE_OWNER_ID 0x01007ef00011e000ULL
+/* Its own program's RomFS is the folder .nrr alone: it mounts that as content:, the Switch 1 program's RomFS (program index
+   0) as conorig: and the upgrade pack (add-on content 3) as aocup:. The one RomFS of its .nup is the Switch 1
+   program's, and the build adds the .nrr to it (scripts/prepare_nro.py), so content: shows that folder only
+   (romfs_mounts.h): the game mounts conorig: at main+0x74d0 only when content:/System/Version.txt is not found. */
+#define GAME_ROMFS_OWN_FOLDER ".nrr"
+/* As GAME_TOTK2, main loads libPorterDll.Nin_Ounce_NVN2 through nn::ro at boot (here Yaz0-compressed in the upgrade pack). */
+#define GAME_LOADS_NRO 1
+#define TOTK_GAME_VERSION "1.9.0"
+#define GAME_NAME "Breath of the Wild (Switch 2 Edition)"
+#define GAME_FOLDER "BotW2"   /* ~/Library/Application Support/MacNativeGames/<GAME_FOLDER>: never the Switch 1 app's BotW */
+#define GAME_LOG "botw2"
+#define GAME_INBOX_ID "botw2"   /* the shader inbox's id for this game (totk_contrib_upload.h) */
+#define TOTK_GAME_DIR "bw2"
+#define GAME_ADDR_0xe995c4 0xffffffffu
+#define GAME_ADDR_0x2aa4fa0 0xffffffffu
+#define GAME_ADDR_0x453f648 0xffffffffu
+#elif defined(GAME_SPLR)
+/* Splatoon Raiders (0400380020056000), update v65536 (SDK 21.4.4 for the Switch 2, NVN2 231.39; modules main, subsdk0, sdk):
+   uses the GAME_NS2 host like Donkey Kong Bananza. */
+#ifndef GAME_NS2
+#define GAME_NS2 1
+#endif
+#define GAME_TITLE_ID 0x0400380020056000ULL
+#define TOTK_GAME_VERSION "v65536"
+#define GAME_NAME "Splatoon Raiders"
+#define GAME_FOLDER "SplatoonRaiders"
+#define GAME_LOG "splatoon-raiders"
+#define GAME_INBOX_ID "splr"
+#define TOTK_GAME_DIR "splr"
+#define GAME_ADDR_0xe995c4 0xffffffffu
+#define GAME_ADDR_0x2aa4fa0 0xffffffffu
+#define GAME_ADDR_0x453f648 0xffffffffu
 #elif defined(TOTK_GAME_V143)
 #define TOTK_GAME_VERSION "1.4.3"
 #define TOTK_GAME_DIR "v143"
@@ -124,6 +193,8 @@
 #define GAME_ADDR_0x453f648 0x4615d78
 #define GAME_ADDR_0x8f6cbc 0x8f2798
 #define GAME_ADDR_0xce3fec 0xbda798
+#define GAME_ADDR_0x12a1634 0x12bd34c   /* the physics world's step count: both places (patch_physics_steps) */
+#define GAME_ADDR_0x22b063c 0x232d1a4
 #define GAME_OUTPUT_CALL_WORD 0x94000083u
 #else
 #define TOTK_GAME_VERSION "1.0.0"
@@ -164,6 +235,8 @@
 #define GAME_ADDR_0x453f648 0x453f648
 #define GAME_ADDR_0x8f6cbc 0x8f6cbc
 #define GAME_ADDR_0xce3fec 0xce3fec
+#define GAME_ADDR_0x12a1634 0x12a1634
+#define GAME_ADDR_0x22b063c 0x22b063c
 #define GAME_OUTPUT_CALL_WORD 0x94000082u
 #endif
 /* Tears of the Kingdom itself (any version): its patch sites, crash fixups and survey. */

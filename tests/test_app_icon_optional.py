@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-CALLERS = ('build_app.py', 'games/oot/build.py')
+CALLERS = ('build_app.py', 'games/oot/build.py', 'games/fefw/build.py')
 
 
 def source_spec_calls(path):
@@ -42,7 +42,9 @@ class AppIconOptional(unittest.TestCase):
 
     def test_the_build_record_reads_the_icon_only_when_there_is_one(self):
         text = (REPO / 'build_app.py').read_text()
-        self.assertIn("if icon_spec.is_file() and (tree / 'build/AppIcon.icns').is_file():", text)
+        self.assertIn("icon_spec, icon = g['folder'] / 'assets/app-icon-original.json', tree / 'build/AppIcon.icns'", text)
+        self.assertIn('if icon.is_file():', text)
+        self.assertIn("if icon_spec.is_file() and (tree / 'build/AppIcon.source.json').is_file():", text)
 
 
 if __name__ == '__main__':

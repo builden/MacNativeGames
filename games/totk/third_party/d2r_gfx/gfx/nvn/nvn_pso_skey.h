@@ -8,6 +8,12 @@ typedef struct {
     va_st attr[16]; vs_st stream[16];
     uint8_t lmap[8]; const void *fsfn;
 } pso_key;
+#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
+#define SPLR_PROBE_PSO (1u << 9)
+static inline void splr_probe_key(pso_key *k, int has_fragment) {
+    if (has_fragment && k->cfmt[0] == MTLPixelFormatRG11B10Float) k->a2c |= SPLR_PROBE_PSO;
+}
+#endif
 // pso_key.a2c: bit 0 alpha-to-coverage; bit 1 (TOTK) layered pass, the vertex function writes the render target array index;
 // bits 2-3 (TOTK_MFX) MetalFX copy role of the draw: 1 scene to attachment 6, 2 / 3 UI (blended / opaque) to attachment 7;
 // bit 4 (TOTK) the vertex function emulates a sampler border colour Metal lacks (vs_fn_for, border_key).
@@ -19,6 +25,11 @@ typedef struct {
  * Separate cache identity from the original vertex-input pipeline. */
 #define PSO_HOST_RECT 64u
 #define PSO_HOST_OUTPUT 128u   /* Plain native SBS output; no Labo lens fragment. */
+#if defined(GAME_FEFW)
+/* "hilitekey" (live material isolation): this draw's pipeline has a solid red fragment function. A separate cache
+   identity (bit 8) so the archive / memo do not hand back the normal pipeline. */
+#define PSO_DIAG_HILITE 256u
+#endif
 /* The host bits: such a pipeline is built in play from a host function and never archived (pso_archive_key), so a listed
    row is never one: a row with them comes from a runtime where the bits meant nothing (Ocarina of Time's list holds 69,
    recorded 2026-11-09) or from a VR session. pso_skey_parse refuses it, as building it would ask for the VR host function
@@ -75,6 +86,10 @@ static inline int pso_skey_parse(const char *hex, pso_skey *out) {
         p[i / 2] = (uint8_t)(a << 4 | b);
     }
     if (out->k.a2c & PSO_HOST_BITS) return -1;   // never a listed pipeline (PSO_HOST_BITS)
+#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
+    /* Warm existing recipes under the same key as the first live draw. */
+    splr_probe_key(&out->k, out->fs[0] != 0);
+#endif
     pso_key_norm(&out->k, out->merged);   // also rows recorded before keys were made so
     return 0;
 }

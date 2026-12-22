@@ -189,12 +189,16 @@ def prepare_work(work, python, logs):
     excludes = [f'--exclude=/{name}' for name in ('extracted', 'rewritten', 'build', 'analysis', '.venv', 'tooling', 'MvDK_build')]
     run(['rsync', '-rlpD', '--checksum', '--exclude=__pycache__', '--exclude=*.app/', *excludes, f'{GAME_DIR}/', f'{tree}/'],
         logs / 'sources.log')
+    # its links into the repository's shared/ (runtime/movie_pace.h, …; 3964c8a2) point nowhere in the copy: their files
+    sys.path.insert(0, str(GAME_DIR.parents[1]))
+    from tools.port_app.adapter import resolve_outside_links
+    resolve_outside_links(GAME_DIR, tree, skip=('extracted', 'rewritten', 'build', 'analysis', '.venv', 'tooling', 'MvDK_build'))
     say('1. fetching the pinned SPIRV-Cross sources')
     git_fetch(*SPIRV_CROSS, work / 'src/SPIRV-Cross', logs / 'fetch-spirv-cross.log')
     venv = work / 'venv'
     if not (venv / 'bin/python').exists():
         say('1. Python environment for the build tools')
-        run([python, '-m', 'venv', venv], logs / 'venv.log')
+        run([python, '-m', 'venv', '--clear', venv], logs / 'venv.log')
     run([venv / 'bin/python', '-m', 'pip', 'install', '-q', '-r', tree / 'requirements.txt'], logs / 'pip.log')
     probe = subprocess.run([venv / 'bin/python', '-c', 'import compression.zstd'], capture_output=True)
     if probe.returncode:
@@ -378,8 +382,18 @@ def data_bundle(tree, logs):
     return bundle
 
 
+def seal_problem(app):
+    """None when the app's own seal verifies, else what codesign said, its first lines on one line (build_app.seal_problem;
+    the site's report 115 said only that a seal did not verify)."""
+    done = subprocess.run(['codesign', '--verify', '--strict', '-v', app], capture_output=True, text=True, errors='replace')
+    if done.returncode == 0:
+        return None
+    said = [line.strip() for line in (done.stderr + done.stdout).splitlines() if line.strip()]
+    return '; '.join(said[:6]) or f'codesign exit {done.returncode}, nothing printed'
+
+
 def app_seal_valid(app):
-    return subprocess.run(['codesign', '--verify', '--strict', app], capture_output=True).returncode == 0
+    return seal_problem(app) is None
 
 
 def keep_game_data(new, old):
@@ -419,7 +433,8 @@ def install_app(new, out):
     are deleted in the background."""
     kept = out.exists() and keep_game_data(new, out)
     if not kept and not app_seal_valid(new):
-        raise BuildError(f'{new}: the new app\'s signature does not verify (codesign --verify --strict); the installed app is unchanged')
+        raise BuildError(f'{new}: the new app\'s signature does not verify (codesign --verify --strict: '
+                         f'{seal_problem(new) or "it verified when asked again"}); the installed app is unchanged')
     leftovers = sorted(out.parent.glob(f'{glob.escape(out.name)}.replaced-*'))
     if out.exists():
         old = out.with_name(f'{out.name}.replaced-{os.getpid()}')
@@ -458,6 +473,8 @@ def step_app(tree, out, logs):
     link_path.parent.mkdir(parents=True, exist_ok=True)
     link_path.symlink_to(os.path.relpath(tmp / 'Contents/Helpers' / bundle.name / 'Contents/Resources/romfs.bin', link_path.parent))
     clone(tree / 'build/app-launcher', tmp / f'Contents/MacOS/{EXECUTABLE}')
+    sys.path.insert(0, str(GAME_DIR.parents[1]))
+    from tools.port_app import bundle as port_bundle
     info = dict(CFBundleDevelopmentRegion='en', CFBundleExecutable=EXECUTABLE, CFBundleIdentifier=BUNDLE_ID, CFBundleName=APP_NAME,
                 CFBundleDisplayName=APP_NAME, CFBundlePackageType='APPL', CFBundleShortVersionString=EXPECTED['display_version'],
                 CFBundleVersion=str(EXPECTED['version'] + 1), LSMinimumSystemVersion='26.0', NSHighResolutionCapable=True,
@@ -465,7 +482,7 @@ def step_app(tree, out, logs):
                 GCSupportsControllerUserInteraction=True,
                 # what made the app, as build_app.record_update_source writes it: a rebuild without --work (MNG Launcher,
                 # build_app.default_work) reuses this work folder
-                MNGSourceRepo=str(GAME_DIR.parents[1]), MNGWorkFolder=str(tree.parent.resolve()), MNGBuildPython=sys.executable)
+                **port_bundle.update_record(tree.parent.resolve(), GAME_DIR.parents[1]))
     icon = tree / 'build/AppIcon.icns'
     if icon.exists():
         clone(icon, tmp / 'Contents/Resources/AppIcon.icns')
@@ -528,7 +545,7 @@ def main(argv):
     step_binary(tree, game, keys, logs)
     say(f'5. app: assembling {out}')
     step_app(tree, out, logs)
-    run([LSREGISTER, '-f', out], logs / 'register-app.log')
+    subprocess.run([LSREGISTER, '-f', out], check=False)   # the app is built either way (build_app.register_app)
     say('5. app: macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
     r = subprocess.run([out / f'Contents/MacOS/{EXECUTABLE}', '--check'], capture_output=True, text=True, timeout=1800)
     if r.returncode:

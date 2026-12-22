@@ -102,7 +102,7 @@ PYTHON_UNUSED = ('lib/libpython3.14.dylib', 'lib/libtcl9.0.dylib', 'lib/libtcl9t
 
 def trim_python(python):
     """Removes PYTHON_UNUSED (each must be there: a new Python release that moved one is noticed), then checks that the
-    interpreter imports what the builds use and makes a virtual environment with pip."""
+    interpreter imports what the builds use and makes a virtual environment with pip, and that it stays as it is signed."""
     for name in PYTHON_UNUSED:
         path = python / name
         if path.is_dir() and not path.is_symlink():
@@ -116,6 +116,37 @@ def trim_python(python):
     with tempfile.TemporaryDirectory() as t:
         run([py, '-m', 'venv', Path(t) / 'venv'])
         run([Path(t) / 'venv/bin/python', '-m', 'pip', '--version'])
+    keep_sealed(python)
+
+
+# Python writes the bytecode of a module it imports for the first time beside it, a new file that breaks the signed app's
+# seal. The Launcher's jobs tell it not to (PYTHONDONTWRITEBYTECODE, bundled_job.py); a build typed by hand in a work
+# folder the Launcher made does not (three files on 2026-12-22), and -I ignores the variable. So this Python tells
+# itself: sitecustomize is read at every start, in a work folder's environment and with -I too.
+NO_BYTECODE = 'import sys\nsys.dont_write_bytecode = True\n'
+
+
+def keep_sealed(python):
+    """Gives the Python NO_BYTECODE, then checks that starts which do not ask for it leave every file as it was."""
+    own, py = python / 'lib/python3.14/sitecustomize.py', python / 'bin/python3.14'
+    own.write_text(NO_BYTECODE)
+    # Its own bytecode, which the first start would write, and what the Python has already: unchecked is never out of date,
+    # else a copy of the app with other dates gets the modules written again that a start reads before sitecustomize.
+    have = [p.parent.parent / (p.name.split('.')[0] + '.py') for p in python.rglob('__pycache__/*.pyc')]
+    run([py, '-I', '-B', '-m', 'compileall', '-q', '-f', '--invalidation-mode', 'unchecked-hash', '-i', '-'],
+        input='\n'.join(map(str, [own, *have])), text=True)
+
+    def dated():
+        return {p: p.stat().st_mtime_ns for p in python.rglob('*') if p.is_file()}
+
+    before = dated()
+    with tempfile.TemporaryDirectory() as t:
+        run([py, '-m', 'venv', Path(t) / 'venv'])
+        for start in (py, Path(t) / 'venv/bin/python'):   # -I: whatever the builder's environment says about bytecode
+            run([start, '-I', '-c', 'import wave'])       # a module no step before this imports
+    written = [str(p) for p, date in dated().items() if before.get(p) != date]
+    if written:
+        raise SystemExit(f'the Python the Launcher carries writes into the app, which breaks its signature: {written[:3]}')
 
 
 ADD_ON_SOURCES = 'Sources'   # an add-on's Swift files, built with the window's; its CoverAddOns.swift replaces ours
@@ -195,9 +226,35 @@ def own_scratch(scratch, package_path=HERE):
     marker.write_text(f'{package_path}\n')
 
 
+SCRATCH_METAL = 'mng-metal-path'   # in the Swift build folder: the Metal compiler its build plan names
+
+
+def metal_compiler():
+    """Where Xcode's Metal compiler is now; '' without one (Command Line Tools alone)."""
+    found = subprocess.run(['xcrun', '-f', 'metal'], capture_output=True, text=True)
+    return found.stdout.strip() if found.returncode == 0 else ''
+
+
+def same_metal(scratch, metal):
+    """macOS mounts the Metal toolchain at a new path at every start, and the build plan keeps the old one: the first
+    build after a restart then stops with "unable to spawn process ... metal" (2026-12-21). The plan goes when the
+    compiler moved (or its path was never recorded); what is compiled stays."""
+    if not metal:
+        return
+    marker = scratch / SCRATCH_METAL
+    used = marker.read_text().strip() if marker.is_file() else None
+    plan = scratch / 'out/Intermediates.noindex/XCBuildData'
+    if used != metal and plan.is_dir():
+        say('the Metal compiler is at another path than at the last build (a restart): the build plan is redone')
+        shutil.rmtree(plan)
+    scratch.mkdir(parents=True, exist_ok=True)
+    marker.write_text(f'{metal}\n')
+
+
 def binary(scratch, add_on=None):
     here = package(scratch, add_on)
     own_scratch(scratch, here)
+    same_metal(scratch, metal_compiler())
     env = dict(os.environ)
     # --disable-sandbox: SwiftPM compiles a dependency's manifest (SwiftTerm, pinned in Package.swift) in a sandbox of
     # its own, which cannot be made inside another one (this Mac's storage_guard runs every build in sandbox-exec)
@@ -499,6 +556,9 @@ def info(repo):
         'CFBundleExecutable': EXECUTABLE, 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '1.0',
         'CFBundleVersion': '1', 'LSMinimumSystemVersion': '26.0', 'NSHighResolutionCapable': True,
         'LSApplicationCategoryType': 'public.app-category.developer-tools',
+        # the window's two languages (T.s(en, cn)): macOS offers a per-app language in System Settings only for an app
+        # that lists them (issue #2447); the window follows it through Locale.preferredLanguages (GameStrings.swift T.zh)
+        'CFBundleDevelopmentRegion': 'en', 'CFBundleLocalizations': ['en', 'zh-Hans'],
         'MNGRepo': str(repo), 'MNGSourceCommit': commit, 'CFBundleIconFile': 'AppIcon',
         'MNGLauncherCommit': subprocess.run(['git', '-C', str(HERE), 'rev-parse', '--short', 'HEAD'],
                                             capture_output=True, text=True).stdout.strip(),

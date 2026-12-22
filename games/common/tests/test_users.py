@@ -26,7 +26,10 @@ def main():
             command = ['xcrun', 'clang', '-std=c11', '-fobjc-arc', '-I', str(runtime),
                        str(COMMON / 'tests/fixture.m'), str(COMMON / 'users.m'),
                        str(runtime / 'account.c'), str(runtime / 'fs_host.c'), '-framework', 'Cocoa', '-o', str(binary)]
-            if game == 'totk': command.insert(4, '-DTEST_TOTK=1')
+            if game == 'totk':
+                command[4:4] = ['-DGAME_TOTK_RT=1', '-DMNG_SHARED_USERS=1', '-DTEST_TOTK=1']
+            else:
+                command.insert(4, '-DGAME_TOMODACHI=1')
             subprocess.run(command, check=True)
             binaries[game] = binary
 

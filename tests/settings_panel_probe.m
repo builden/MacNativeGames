@@ -4,7 +4,6 @@
 #include "../games/totk/runtime/frontend.m"
 #include "../games/totk/runtime/input.c"
 #include "../games/totk/third_party/d2r_gfx/gfx/nvn/fps_overlay.h"
-#include "../games/totk/third_party/d2r_gfx/gfx/nvn/mfx_target.h"
 #include <assert.h>
 
 /* The probe's game window: real (AppKit lays it out, draws it and routes the probe's events), never seen (user 2026-11-03:
@@ -20,11 +19,9 @@ int mfx_latch(void);
 void mfxup_set(int on);
 void mfxup_output_set(int on);
 int mfxup_output_enabled(void);
-int mfxup_enabled(void);
 void settings_test_output_init(void);
 void settings_test_output_size(unsigned w, unsigned h);
 void settings_test_output_4k(int on);
-void settings_test_output_cap(unsigned w, unsigned h);
 void settings_test_aspect_init(double view);
 void settings_test_aspect_frame(void);
 #ifdef GAME_BOTW190
@@ -41,6 +38,22 @@ void dm_gfx_set_flag(const char *name, int value) {
     else abort();
 }
 /* gfx/nvn/totk_ssao.h's row calls (PR #1316): whether this run patched the AO shaders, and the level last set. */
+/* The cheat engine (games/totk/runtime/cheats.c) behind the 金手指 page: a heading, a cheat that can be switched, one
+   refused, the master code (not listed). */
+static int fakeCheatState[4] = {8, 0, 2, 16};
+static const char *const fakeCheatNames[4] = {"--Hearts--", "Infinite hearts", "Moon jump", "Master"};
+int runtime_cheats_ready(void) { return 1; }
+int runtime_cheats_code_ok(void) { return 1; }
+int runtime_cheats_count(void) { return 4; }
+const char *runtime_cheats_name(int i) { return i >= 0 && i < 4 ? fakeCheatNames[i] : ""; }
+int runtime_cheats_state(int i) { return i >= 0 && i < 4 ? fakeCheatState[i] : 0; }
+void runtime_cheats_problem(int i, char *out, size_t n) { snprintf(out, n, "%s", i == 2 ? "main+0x10 is the app's own code" : ""); }
+int runtime_cheats_set(int i, int on) { if (i == 1) fakeCheatState[1] = on ? 1 : 0; return runtime_cheats_state(i); }
+int runtime_cheats_reload(void) { return 1; }
+int runtime_cheats_path(char *out, size_t n, const char *suffix) { snprintf(out, n, "/nonexistent/cheats/277178B7DBA1B6D4%s", suffix); return 1; }
+int runtime_cheats_dir(char *out, size_t n) { snprintf(out, n, "/nonexistent/cheats"); return 1; }
+const char *runtime_cheats_build_id(void) { return "277178B7DBA1B6D4"; }
+const char *runtime_cheats_name_zh(int i) { return i == 1 ? "无限血量" : NULL; }
 static int fakeSsaoLive = 1, fakeSsaoSet = -1, fakeSsaoStart = -1;
 void dm_gfx_ssao_start(int pct) { fakeSsaoStart = pct; }
 int dm_gfx_ssao_locked(void) { return 0; }
@@ -80,6 +93,10 @@ int dm_gfx_keepalive(void) { return fakeKeepalive; }
 void dm_gfx_keepalive_set(int on) { fakeKeepalive = on != 0; }
 void dm_gfx_sharpen_set(int pct) { fakeSharpen = pct; }
 int dm_gfx_sharpen(void) { return fakeSharpen; }
+static int fakeLut, fakeLutFile = 1;   /* Breath of the Wild 1.9.0's colour filter (gfx/nvn/botw_finish.h): its strength; 1 = color-filter.cube read, -1 = none */
+void dm_gfx_lut_set(int pct) { fakeLut = pct; }
+int dm_gfx_lut(void) { return fakeLut; }
+int dm_gfx_lut_file(void) { return fakeLutFile; }
 static int fakeFxaaReplaced;   /* Breath of the Wild 1.9.0: MetalFX replaces the FXAA / upscale draw (gfx/nvn/botw_finish.h) */
 int dm_gfx_botw_fxaa_replaced(void) { return fakeFxaaReplaced; }
 int dm_gfx_fx_count(void) { return 2; }
@@ -123,8 +140,14 @@ void vr_set_eye_spring_ms(int ms) { (void)ms; }
 int vr_6dof(void) { return 0; }
 int vr_motion(void) { return 0; }
 void vr_set_motion(int on) { (void)on; }
-void vr_panel_image(const void *p, int w, int h, int s) { (void)p; (void)w; (void)h; (void)s; }
-int vr_panel_in_headset(void) { return 0; }
+/* What VR shows of the panel (settings_vr_capture), kept as a picture. */
+static int fakeHeadset;
+static CIImage *headsetPicture;
+int vr_panel_in_headset(void) { return fakeHeadset; }
+void vr_panel_image(const void *p, int w, int h, int s) {
+    headsetPicture = p ? [NSClassFromString(@"CIImage") imageWithBitmapData:[NSData dataWithBytes:p length:(NSUInteger)h * (NSUInteger)s]
+        bytesPerRow:(size_t)s size:CGSizeMake(w, h) format:kCIFormatBGRA8 colorSpace:NULL] : nil;
+}
 void vr_set_6dof(int on) { (void)on; }
 int vr_afr(void) { return 0; }
 void vr_set_afr(int on) { (void)on; }
@@ -244,6 +267,22 @@ int runtime_triggers_locked(void) { return fakeTriggersLocked; }
 int runtime_triggers_choice(void) { return fakeTriggers; }
 void runtime_triggers_choose(int on) { fakeTriggers = !!on; }
 void runtime_triggers_release(void) {}
+/* runtime/gamepad_core.h's L2 dead zone without a controller. */
+static int fakeL2 = 10, fakeL2Locked;
+int runtime_l2_deadzone(void) { return fakeL2; }
+int runtime_l2_deadzone_locked(void) { return fakeL2Locked; }
+void runtime_l2_deadzone_set(int percent) { fakeL2 = percent; }
+/* runtime/dualsense_haptics.h's switch without a controller. */
+static int fakeHaptics = 1, fakeHapticsLocked, fakeHapticsAvailable = 1;
+int runtime_haptics_available(void) { return fakeHapticsAvailable; }
+int runtime_haptics_locked(void) { return fakeHapticsLocked; }
+int runtime_haptics_choice(void) { return fakeHaptics; }
+void runtime_haptics_choose(int on) { fakeHaptics = !!on; }
+static int fakeMoves = 1, fakeMovesLocked;
+int runtime_moves_available(void) { return TOTK_V143; }
+int runtime_moves_locked(void) { return fakeMovesLocked; }
+int runtime_moves_choice(void) { return fakeMoves; }
+void runtime_moves_choose(int on) { fakeMoves = !!on; }
 /* A window key is the user's input (runtime/input.c user_input): it stops a survey and an auto-load, neither here. */
 void runtime_survey_cancel_user(void) {}
 void runtime_autoload_user_input(void) {}
@@ -359,47 +398,27 @@ static BOOL titled(NSButton *b, NSString *text) {
     fprintf(stderr, "box shows %s, expected %s\n", b.title.UTF8String, text.UTF8String); return NO;
 }
 static BOOL switched(NSString *title) { [settingsPanel.timer fire]; return ((NSSwitch *)row(title).control).state == NSControlStateValueOn; }
-/* The Display page's Resolution and Upscale to (settings_stops: a slider, or a pop-up when there is one choice): what it
-   shows, and a pick as the mouse makes it (released on that stop). A Resolution or MetalFX pick makes the rows again
-   through the main queue (the target's stops change), so each pick waits for that. */
-static NSString *showing(NSString *title) {
-    [settingsPanel.timer fire]; TOTKSettingRow *r = row(title);
-    return r.stops ? r.valueLabel.stringValue : ((NSPopUpButton *)r.control).titleOfSelectedItem;
-}
-static void stopped(NSString *title, NSString *choice) {
-    NSString *now = showing(title);
-    if (![now isEqualToString:choice]) { fprintf(stderr, "%s shows %s, expected %s\n", title.UTF8String, now.UTF8String, choice.UTF8String); abort(); }
-}
-static void slide(NSString *title, NSString *choice) {
-    TOTKSettingRow *r = row(title); NSUInteger i = [r.choices indexOfObject:choice];
-    if (i == NSNotFound || !r.control.enabled) { fprintf(stderr, "%s: no stop %s (or greyed out)\n", title.UTF8String, choice.UTF8String); abort(); }
-    if (r.stops) ((NSSlider *)r.control).integerValue = (NSInteger)i; else [(NSPopUpButton *)r.control selectItemAtIndex:(NSInteger)i];
-    [r changed:r.control]; tick(); settings_test_aspect_frame();
-}
-static void metalfx(BOOL on) { flip(@"MetalFX", on); tick(); }
-static BOOL greyed(NSString *title) { [settingsPanel.timer fire]; return !row(title).control.enabled; }
-static uint32_t target_file(void) {   /* graphics-mfx-target.txt as the next start reads it: 0 window, else w << 16 | h */
-    char word[32]; if (!runtime_setting_word("graphics-mfx-target.txt", word, sizeof word)) return 0xfffffffeu;
-    unsigned w, h; if (!strcmp(word, "window\n")) return 0;
-    return sscanf(word, "%ux%u", &w, &h) == 2 ? mfx_target_pack(w, h) : 0xfffffffdu;
-}
 
 static void persistence_probe(const char *action) {
 #ifdef GAME_BOTW190
-    const int outputMode = OUTPUT_MODE_METALFX;   /* 1.9.0 has no native 2K canvas mode here: 1080p with MetalFX on. */
+    const int outputMode = OUTPUT_MODE_METALFX;   /* 1.9.0 has no native 2K canvas mode. */
+    NSString *outputChoice = @"1080p + MetalFX upscaling";
 #else
     const int outputMode = OUTPUT_MODE_NATIVE;
+    NSString *outputChoice = @"2K (2560×1440)";
 #endif
     window = probe_window();
     window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
     if (!strcmp(action, "save")) {
         settings_test_output_init(); settings_test_aspect_init(16.0 / 9); settings_show(1);
         pick(@"Overlay", @"FPS + playtime"); pick(@"Frame interpolation", @"40+40");
-        if (outputMode == OUTPUT_MODE_METALFX) metalfx(YES); else slide(@"Resolution", @"2K (2560×1440)");
-        pick(@"Aspect ratio", @"21:9"); pick(@"Edge smoothing", @"MetalFX");
+        pick(@"Resolution", outputChoice); pick(@"Aspect ratio", @"21:9"); pick(@"Edge smoothing", @"MetalFX");
 #if defined(TOTK_GAME_V143) || defined(GAME_BOTW190)   /* 1.4.3's anti-aliasing rows on both */
         pick(@"Anti-aliasing method",@"FXAA");pick(@"Anti-aliasing quality",@"Quality");
         pick(@"Anti-aliasing method",@"SMAA");tick();pick(@"Anti-aliasing quality",@"Ultra");
+#endif
+#ifdef GAME_BOTW190
+        pick(@"Colour filter (color-filter.cube)", @"75%"); assert(fakeLut == 75);
 #endif
         assert(fakeLock == 0 && mfx_requested() == MFX_40); return;
     }
@@ -409,6 +428,9 @@ static void persistence_probe(const char *action) {
         assert(fakeSmaa&&fakeSmaaQuality==3&&fakeFxaaQuality==1);
         dm_gfx_aa_method_set(1);assert(atomic_load(&g_fin_fxaa_quality));
         dm_gfx_aa_method_set(2);assert(fakeSmaaQuality==3&&!atomic_load(&g_fin_fxaa_quality));
+#ifdef GAME_BOTW190
+        assert(fakeLut == 75);   /* the colour filter's strength comes back at the next launch */
+#endif
     }
 #endif
     if (!strcmp(action, "corrupt")) {
@@ -453,9 +475,9 @@ static void frame_probe(void) {
     assert(getenv("SETTINGS_TEST_DIR"));
     unsetenv("TOTK_MFX");
     TOTKSettingRow *lock=frame_row(@"Frame lock"), *interp=frame_row(@"Frame interpolation (MetalFX)");
-    assert(([lock.values isEqualToArray:@[@0,@30,@40,@60,@72,@90,@120]] && lock.set));
+    assert(([lock.values isEqualToArray:@[@0,@30,@40,@45,@60,@72,@90,@120]] && lock.set));
     assert(fakeLock==0); settings_restore_begin(); assert(fakeLock==0);
-    const int rates[]={0,30,40,60,72,90,120};
+    const int rates[]={0,30,40,45,60,72,90,120};
     for(unsigned i=0;i<sizeof rates/sizeof *rates;i++){
         int fps=rates[i]; char expected[32];
         if(fps)snprintf(expected,sizeof expected,"lock-%d",fps);else strcpy(expected,"off");
@@ -684,7 +706,164 @@ static void shots_probe(void) {
     TOTKShotsPage *page = shots_page();
     assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_SHOTS && settingsPanel.tabs.selectedSegment == SETTINGS_PAGE_SHOTS && !page.hidden);
     assert([[settingsPanel.tabs labelForSegment:SETTINGS_PAGE_SHOTS] isEqualToString:@"Screenshots"] && SETTINGS_PAGE_SHOTS == SETTINGS_PAGE_BOARD + 1);
-    assert(settingsPanel.tabs.segmentCount == settings_pages() && settings_pages() - 1 == (vr_enabled() ? SETTINGS_PAGE_VR : SETTINGS_PAGE_SHOTS));
+    assert(settingsPanel.tabs.segmentCount == settings_pages() && settings_tab_page(settings_pages() - 1) == (vr_enabled() ? SETTINGS_PAGE_VR : SETTINGS_HAS_BLUEPRINTS ? SETTINGS_PAGE_BLUEPRINTS : SETTINGS_HAS_CLARITY ? SETTINGS_PAGE_CLARITY : SETTINGS_HAS_CHARACTERS && SETTINGS_SHOW_CHARACTERS ? SETTINGS_PAGE_CHARACTERS : SETTINGS_HAS_CHEATS ? SETTINGS_PAGE_CHEATS : SETTINGS_PAGE_SHOTS));
+    for (int t = 0; t < settings_pages(); t++) assert(settings_tab_page(t) != SETTINGS_PAGE_CHARACTERS || SETTINGS_SHOW_CHARACTERS);   /* hidden (user 2026-12-06) */
+#if SETTINGS_HAS_CLARITY
+    {   /* the 画面清晰度 page (settings_clarity.h): four rows; what is in force read from the mod library's record */
+        NSUInteger n = 0; for (TOTKSettingRow *r in settingsPanel.allRows) n += r.page == SETTINGS_PAGE_CLARITY;
+        assert(n == 4 && [[settingsPanel.tabs labelForSegment:settings_page_tab(SETTINGS_PAGE_CLARITY)] isEqualToString:@"Clarity"]);
+        const char *profile = getenv("TOTK_PROFILE_DIR"); char *kept = profile ? strdup(profile) : NULL;
+        NSString *data = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"clarity-probe-%d", getpid()]];
+        setenv("TOTK_PROFILE_DIR", [data stringByAppendingPathComponent:@"profile"].fileSystemRepresentation, 1);
+        int preset, caves; clarity_now(&preset, &caves);
+        assert(preset == CLARITY_OFF && caves == 1 && !clarity_pending());   /* no library: 原版 */
+        clarity_pick = CLARITY_BALANCED; assert(clarity_pending()); clarity_pick = -1;
+        /* what 应用并重启 hands the job: caves a JSON boolean (tab_mods._flag refuses 1 / 0) */
+        assert([clarity_args(CLARITY_BALANCED, 1) isEqualToString:@"{\"caves\":true,\"preset\":\"balanced\"}"]);
+        assert([clarity_args(CLARITY_OFF, 0) isEqualToString:@"{\"caves\":false,\"preset\":null}"]);
+        assert([clarity_args(CLARITY_CRYSTAL, 2 != 0) isEqualToString:@"{\"caves\":true,\"preset\":\"crystal\"}"]);
+        NSString *lib = [data stringByAppendingPathComponent:@"mod-library/v143"];
+        [NSFileManager.defaultManager createDirectoryAtPath:lib withIntermediateDirectories:YES attributes:nil error:NULL];
+        [@"{\"enabled\": [\"builder-clarity\"], \"clarity\": {\"preset\": \"balanced\", \"caves\": false}}" writeToFile:[lib stringByAppendingPathComponent:@"library.json"] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        clarity_now(&preset, &caves);
+        assert(preset == CLARITY_BALANCED && caves == 0 && !clarity_pending());
+        clarity_pick = CLARITY_OFF; assert(clarity_pending()); clarity_pick = -1;
+        [NSFileManager.defaultManager removeItemAtPath:data error:NULL];
+        if (kept) { setenv("TOTK_PROFILE_DIR", kept, 1); free(kept); } else unsetenv("TOTK_PROFILE_DIR");
+        clarity_now(&preset, &caves); assert(preset == CLARITY_OFF);
+    }
+#endif
+#if SETTINGS_HAS_CHEATS
+    {   /* the 金手指 page (cheat_tab.h) from the fake engine above: a heading, one switch on, one refused with its reason, no master */
+        [settingsPanel selectPage:SETTINGS_PAGE_CHEATS];
+        TOTKCheatsPage *cheats = (TOTKCheatsPage *)settingsPanel.pages[SETTINGS_PAGE_CHEATS];
+        assert(!cheats.hidden && cheats.switches.count == 2 && cheats.switches[0].enabled && !cheats.switches[1].enabled);
+        assert([cheats.problems[1].stringValue isEqualToString:@"main+0x10 is the app's own code"] && [cheats.state.stringValue containsString:@"277178B7DBA1B6D4"]);
+        assert([settingsPanel.controllerTargets containsObject:cheats.switches[0]] && ![settingsPanel.controllerTargets containsObject:cheats.switches[1]]);
+        if (getenv("CHEATS_TEST_PNG")) {   /* a picture of the page, for a look */
+            if (getenv("CHEATS_TEST_ZH")) { setenv("TOTK_UI_LANG", "zh", 1); [cheats rebuild]; [cheats refresh]; }   /* its Chinese names */
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];   /* the page's fade-in */
+            NSView *v = settingsPanel; NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds]; [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+            [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(getenv("CHEATS_TEST_PNG")) atomically:YES];
+        }
+        cheats.switches[0].state = NSControlStateValueOn; [cheats flipped:cheats.switches[0]];
+        assert(runtime_cheats_state(1) == 1 && cheats.switches[0].state == NSControlStateValueOn);
+        [cheats.switches[0] setState:NSControlStateValueOff]; [cheats flipped:cheats.switches[0]]; assert(runtime_cheats_state(1) == 0);
+        [settingsPanel selectPage:SETTINGS_PAGE_SHOTS];
+    }
+#endif
+#if SETTINGS_HAS_CHARACTERS
+    {   /* 角色替换: a download of several mods offered as parts to choose (character_parts.h; 2026-12-05, a wolf Link of 47
+           folders refused as several): one folder at a time, one of each 必要配置 group, 安装所选 only when each is filled */
+        TOTKCharactersPage *chars = (TOTKCharactersPage *)settingsPanel.pages[SETTINGS_PAGE_CHARACTERS];
+        NSArray<NSString *> *parts = @[@"P/Free", @"P/Std/W Ver3.2", @"P/Std/W【必要配置1】a", @"P/Std/W【必要配置1】b", @"P/Std/W【可选功能】c"];
+        [chars offerParts:parts target:@"/nonexistent/parts.zip" mod:@5];
+        assert(chars.choice && chars.scroll.hidden && chars.partBoxes.count == 5 && chars.choiceButtons.count == 7 && !chars.partsInstall.enabled);
+        assert([chars.partBoxes[1].title isEqualToString:@"Ver3.2"] && [chars.partBoxes[2].title isEqualToString:@"【必要配置1】a"] && [chars.partBoxes[0].title isEqualToString:@"Free"]);
+        [chars togglePart:chars.partBoxes[1]];
+        assert(!chars.partsInstall.enabled && [chars.message containsString:@"1"]);          /* 必要配置1 still empty */
+        [chars togglePart:chars.partBoxes[3]];
+        assert(chars.partsInstall.enabled && chars.partBoxes[1].state == NSControlStateValueOn && chars.partBoxes[3].state == NSControlStateValueOn);
+        [chars togglePart:chars.partBoxes[2]];                                                 /* the other item of group 1 */
+        assert(chars.partBoxes[2].state == NSControlStateValueOn && chars.partBoxes[3].state == NSControlStateValueOff && chars.partsInstall.enabled);
+        [chars togglePart:chars.partBoxes[0]];                                                 /* another folder: the rest go */
+        assert(chars.partBoxes[0].state == NSControlStateValueOn && chars.partBoxes[1].state == NSControlStateValueOff && chars.partsInstall.enabled);
+        [chars cancelParts:nil];
+        assert(!chars.choice && !chars.scroll.hidden && !chars.choiceParts && !chars.partBoxes);
+        /* the row of the mod coming down (user 2026-12-05: "在 row 上显示 进度条 和取消 按钮"): a bar, the amount, 取消 */
+        [chars.records setArray:@[@{@"_idRow": @7, @"_sName": @"Wolf"}, @{@"_idRow": @8, @"_sName": @"Other"}]]; [chars layoutList];
+        NSTextField *sub = [chars.installs[0].superview viewWithTag:CHARACTER_TAB_SUB_TAG]; NSString *detail = sub.stringValue;
+        chars.busy = YES; chars.downloadMod = @7; [chars showDownloadRow];
+        assert(chars.downloadBar && chars.downloadBar.superview == chars.installs[0].superview && chars.downloadCancel == chars.installs[0]);
+        assert([chars.installs[0].title isEqualToString:@"Cancel"] && chars.installs[0].action == @selector(cancelDownload:));
+        assert(NSMaxX(chars.installs[0].frame) <= NSWidth(chars.installs[0].superview.frame) && NSMaxX(chars.downloadBar.frame) < NSMinX(chars.installs[0].frame));
+        chars.downloadFraction = 0.07; chars.downloadAmount = character_tab_amount(8400000, 119051131); [chars updateDownloadRow]; [chars refresh];
+        assert(chars.downloadBar.doubleValue == 0.07 && [sub.stringValue isEqualToString:@"8.4 of 119.1 MB (7%)"]);
+        assert(chars.installs[0].enabled && !chars.installs[1].enabled);                    /* busy: only 取消 */
+        [chars.records insertObject:@{@"_idRow": @6, @"_sName": @"New"} atIndex:0]; [chars layoutList];   /* laid out again */
+        assert([chars.installs[1].title isEqualToString:@"Cancel"] && chars.downloadBar.superview == chars.installs[1].superview);
+        sub = [chars.installs[1].superview viewWithTag:CHARACTER_TAB_SUB_TAG];
+        chars.busy = NO; [chars endDownloadRow];
+        assert(!chars.downloadMod && !chars.downloadBar && [chars.installs[1].title isEqualToString:@"Download"] && chars.installs[1].action == @selector(install:));
+        assert([sub.stringValue isEqualToString:detail]);
+        /* one in use per category (user 2026-12-05 "b"): each row's button from the library and the game's folder
+           (character_library.h), the one in use outlined and marked; 我的模型 adds 删除 */
+        NSDictionary *dl = @{@6: @{@"stems": @[@"a"], @"meta": @{@"category": @(SETTINGS_GAMEBANANA_CHARACTERS), @"_sName": @"New"}},
+                             @7: @{@"stems": @[@"b"], @"meta": @{@"category": @(SETTINGS_GAMEBANANA_CHARACTERS), @"_sName": @"Wolf"}},
+                             @8: @{@"stems": @[@"c"], @"meta": @{@"category": @(SETTINGS_GAMEBANANA_MODELS), @"_sName": @"Other"}}};
+        chars.downloads = dl;
+        chars.library = @{@6: @{@"state": @(CHARACTER_OFF), @"ids": @[@"a"], @"wear": @"Wear: Hylian Hood"}, @7: @{@"state": @(CHARACTER_LIVE), @"ids": @[@"b"], @"on": @[@"b"], @"wear": @"Wear: Cap of the Wild"},
+                          @8: @{@"state": @(CHARACTER_PENDING), @"ids": @[@"c"], @"on": @[@"c"]}};
+        [chars layoutList]; [chars refresh];
+        assert([chars.installs[0].title isEqualToString:@"Use"] && chars.installs[0].action == @selector(useMod:));
+        assert([chars.installs[1].title isEqualToString:@"Stop using"] && chars.installs[1].action == @selector(stopMod:));
+        assert([chars.installs[2].title isEqualToString:@"Restart the game"] && chars.installs[2].action == @selector(restartGame:));
+        NSTextField *liveLine = [chars.installs[1].superview viewWithTag:CHARACTER_TAB_SUB_TAG];
+        assert([((NSTextField *)[chars.installs[0].superview viewWithTag:CHARACTER_TAB_SUB_TAG]).stringValue hasPrefix:@"Wear: Hylian Hood · "]);   /* what to wear (user 2026-12-05 "1 做") */
+        assert([liveLine.stringValue hasPrefix:@"✓ In use · in the game · Wear: Cap of the Wild"] && chars.installs[1].superview.layer.borderWidth > 0 && chars.installs[0].superview.layer.borderWidth == 0);
+        assert([[chars currentLine] isEqualToString:@"Character: Wolf (in the game) · Model: Other (after a restart)"]);
+        /* 2026-12-06 (user: "为什么？"): a mod the tool cannot switch on says why and offers no Use (删除 only, 我的模型);
+           one that Use reads again keeps Use with its line */
+        chars.library = @{@6: @{@"state": @(CHARACTER_UNUSABLE), @"ids": @[@"a"], @"why": @"Made for TOTK 1.1.0–1.1.1 and could not be converted for 1.4.3: it cannot be used."},
+                          @7: @{@"state": @(CHARACTER_OFF), @"ids": @[@"b"], @"why": @"Made for TOTK 1.1.0–1.1.1: Use converts it for 1.4.3."}, @8: @{@"state": @(CHARACTER_OFF), @"ids": @[@"c"]}};
+        [chars layoutList]; [chars refresh];
+        NSTextField *unusable = [chars.installs[0].superview viewWithTag:CHARACTER_TAB_SUB_TAG];
+        assert([chars.installs[0].title isEqualToString:@"Cannot use"] && !chars.installs[0].action && !chars.installs[0].enabled);
+        assert([unusable.stringValue hasPrefix:@"Made for TOTK 1.1.0–1.1.1 and could not be converted"] && [unusable.textColor isEqual:NSColor.systemRedColor]);
+        assert(chars.installs[0].superview.layer.borderWidth == 0);
+        assert([chars.installs[1].title isEqualToString:@"Use"] && chars.installs[1].action == @selector(useMod:));
+        assert([((NSTextField *)[chars.installs[1].superview viewWithTag:CHARACTER_TAB_SUB_TAG]).stringValue hasPrefix:@"Made for TOTK 1.1.0–1.1.1: Use converts it"]);
+        assert([[chars currentLine] isEqualToString:@"Character: original · Model: original"]);
+        chars.downloads = @{@6: dl[@6]}; chars.library = @{@6: @{@"state": @(CHARACTER_DOWNLOADED), @"ids": @[]}}; [chars layoutList];   /* 7 not downloaded */
+        assert([chars.installs[0].title isEqualToString:@"Install"] && chars.installs[0].action == @selector(installLocal:));
+        assert([chars.installs[1].title isEqualToString:@"Download"] && chars.installs[1].action == @selector(install:));
+        assert([[chars currentLine] isEqualToString:@"Character: original · Model: original"]);
+        chars.notes[@7] = @"Download failed (offline)"; [chars layoutList];
+        assert([chars.installs[1].title isEqualToString:@"Try again"] && [((NSTextField *)[chars.installs[1].superview viewWithTag:CHARACTER_TAB_SUB_TAG]).stringValue hasPrefix:@"Download failed (offline)"]);
+        [chars.notes removeAllObjects]; chars.downloads = dl;
+        chars.kind.selectedSegment = 2; [chars showMine];
+        assert(chars.mine && chars.records.count == 3 && chars.deletes.count == 3 && chars.more.hidden);
+        NSButton *del = chars.deletes[0], *main0 = chars.installs[0];
+        assert(del.action == @selector(deleteMod:) && NSMaxX(del.frame) < NSMinX(main0.frame) && del.superview == main0.superview);
+        assert(NSMaxX([main0.superview viewWithTag:CHARACTER_TAB_TITLE_TAG].frame) < NSMinX(del.frame));
+        assert(del.enabled == main0.enabled);   /* both need the Launcher's tools; the probe's app has none: both off */
+        del.enabled = main0.enabled = YES; NSArray *targets = [chars targets];   /* a controller reaches 删除 before the row's button */
+        assert([targets indexOfObject:del] != NSNotFound && [targets indexOfObject:del] < [targets indexOfObject:main0]);
+        chars.kind.selectedSegment = 0; chars.downloads = nil; chars.library = nil;
+        {   /* a stopped download (user 2026-12-05: "必须支持 续传"): its row says how much has come and 继续下载 */
+            const char *profile = getenv("TOTK_PROFILE_DIR"); char *kept = profile ? strdup(profile) : NULL;
+            NSString *data = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"resume-probe-%d", getpid()]];
+            setenv("TOTK_PROFILE_DIR", [data stringByAppendingPathComponent:@"profile"].fileSystemRepresentation, 1);
+            NSString *dir = [data stringByAppendingPathComponent:@"mod-downloads/9"];
+            [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+            [[NSData dataWithBytes:"x" length:1] writeToFile:[dir stringByAppendingPathComponent:@".resume"] atomically:YES];
+            [[NSJSONSerialization dataWithJSONObject:@{@"file": @{@"_sFile": @"w.zip", @"_nFilesize": @119051131}, @"got": @8400000} options:0 error:NULL]
+             writeToFile:[dir stringByAppendingPathComponent:@".resume.json"] atomically:YES];
+            [chars.records setArray:@[@{@"_idRow": @9, @"_sName": @"Wolf"}]]; [chars layoutList];
+            NSTextField *paused = [chars.installs[0].superview viewWithTag:CHARACTER_TAB_SUB_TAG];
+            assert([chars.installs[0].title isEqualToString:@"Continue"] && chars.installs[0].action == @selector(resumeDownload:));
+            assert([paused.stringValue hasPrefix:@"Paused · 8.4 of 119.1 MB (7%)"]);
+            [NSFileManager.defaultManager removeItemAtPath:data error:NULL]; [chars layoutList];
+            assert([chars.installs[0].title isEqualToString:@"Download"]);
+            if (kept) { setenv("TOTK_PROFILE_DIR", kept, 1); free(kept); } else unsetenv("TOTK_PROFILE_DIR");
+        }
+        /* a long list: every row's button its own width at the row's right, its name and line beside it (2026-12-05: the
+           tags of the name and the line were 8 and 7, so rows 8 and 9 found their own button and shrank it to 20 px) */
+        NSMutableArray *many = [NSMutableArray array];
+        for (int i = 0; i < 12; i++) [many addObject:@{@"_idRow": @(100 + i), @"_sName": [NSString stringWithFormat:@"Mod %d", i]}];
+        [chars.records setArray:many];
+        chars.downloads = @{@(108): @{@"stems": @[@"r"], @"meta": @{@"category": @(SETTINGS_GAMEBANANA_CHARACTERS)}}};
+        chars.library = @{@(108): @{@"state": @(CHARACTER_PENDING), @"ids": @[@"r"], @"on": @[@"r"]}}; [chars layoutList];
+        for (NSButton *b in chars.installs) {
+            NSView *band = b.superview; NSView *name = [band viewWithTag:CHARACTER_TAB_TITLE_TAG], *line = [band viewWithTag:CHARACTER_TAB_SUB_TAG];
+            assert(name != b && line != b && [name isKindOfClass:NSTextField.class] && [line isKindOfClass:NSTextField.class]);
+            assert(NSWidth(b.frame) >= 40 && NSMaxX(b.frame) <= NSWidth(band.frame) && NSMaxX(name.frame) < NSMinX(b.frame) && NSMaxX(line.frame) < NSMinX(b.frame));
+        }
+        assert([chars.installs[8].title isEqualToString:@"Restart the game"] && NSWidth(chars.installs[8].frame) > NSWidth(chars.installs[7].frame));
+        chars.downloads = nil; chars.library = nil;
+        [chars.records removeAllObjects]; [chars layoutList];
+    }
+#endif
     assert(!page.toggle.enabled && [page.state.stringValue isEqualToString:@"This run shares no screenshots"] && ![settingsPanel.controllerTargets containsObject:page.toggle]);
     for (NSInteger p = 0; p < (NSInteger)settingsPanel.pages.count; p++) assert(settingsPanel.pages[(NSUInteger)p].hidden == (p != SETTINGS_PAGE_SHOTS));
     /* 截屏 (user 2026-11-11): the capture button's request (screenshot.h screenshot_request is what it calls in the game), by a
@@ -1115,6 +1294,67 @@ static void contrib_probe(void) {
     settings_show(0);
 }
 /* The labelled-stops slider and a row that greys out (settings_stops, TOTKSettingRow.enabled), on a panel of just those two rows. */
+/* 自适应窗口分辨率 (settings_game.h, user 2026-12-08): on, the canvas is the largest 16:9 size the window's pixels hold (at
+   most the swapchain), MetalFX off and Resolution greyed; a resize applies half a second after; off, the saved pick
+   again; a start with it on applies it in place of the saved pick. */
+static uint64_t window_fit(void) {   /* the expected canvas, worked out here apart from settings_window_res_fit */
+    CGFloat s = window.backingScaleFactor > 0 ? window.backingScaleFactor : 1;
+    double pw = round(window.contentView.bounds.size.width * s), ph = round(window.contentView.bounds.size.height * s);
+    unsigned mw, mh; assert(runtime_output_canvas_max(&mw, &mh));
+    double h = fmin(fmax(ph, pw * 9 / 16), fmin((double)mh, mw * 9.0 / 16));   /* covers the window both ways */
+    unsigned u = (unsigned)floor(h / 18 + 1e-3);
+    return (uint64_t)(u * 18) << 32 | u * 32;
+}
+static void settle(double seconds) { [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; tick(); }
+static void window_res_probe(void) {
+    NSString *follow = @"Resolution follows the window";
+    assert(getenv("SETTINGS_TEST_DIR"));
+    unsetenv("TOTK_MFX"); unsetenv("TOTK_OUTPUT_RES"); unsetenv("TOTK_MFX_OUTPUT"); unsetenv("TOTK_MFX_UPSCALE");
+    settings_test_output_init(); settings_test_aspect_init(16.0 / 9);
+    window = probe_window();
+    window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
+    settings_show(1); assert(settingsOpen);
+    pick(@"Resolution", @"1080p + MetalFX upscaling"); window.contentView.frame = NSMakeRect(0, 0, 1280, 720);
+    [window setContentSize:NSMakeSize(1280, 720)];
+    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && !switched(follow));
+    assert(row(@"Resolution").control.enabled);
+
+    flip(follow, YES);
+    uint64_t want = window_fit();
+    assert(runtime_output_size_current() == want && !mfxup_output_enabled() && switched(follow));
+    [settingsPanel.timer fire]; assert(!row(@"Resolution").control.enabled);   /* greyed: the window decides */
+    char word[16]; assert(runtime_setting_word("graphics-window-res.txt", word, sizeof word) && !strncmp(word, "on", 2));
+
+    [window setContentSize:NSMakeSize(960, 540)]; settings_window_res_view(); settings_window_res_view();   /* a drag: one apply */
+    assert(runtime_output_size_current() == want);   /* not yet: the window has to stay put */
+    settle(0.8);
+    uint64_t smaller = window_fit();
+    assert(smaller != want && runtime_output_size_current() == smaller);
+
+    /* A window wider than 16:9: the aspect ratio is its shape (no bars), Aspect ratio greyed. */
+    [window setContentSize:NSMakeSize(1280, 600)]; settings_window_res_view(); settle(0.8);
+    assert(fabsf(runtime_aspect_ratio() - 1280.0f / 600) < 0.01f && runtime_output_size_current() == window_fit());
+    [settingsPanel.timer fire]; assert(!row(@"Aspect ratio").control.enabled);
+
+    flip(follow, NO);
+    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && !switched(follow));   /* the saved pick */
+    assert(fabsf(runtime_aspect_ratio() - 16.0f / 9) < 0.01f);   /* no ratio saved: the game's own 16:9 again */
+    [settingsPanel.timer fire]; assert(row(@"Aspect ratio").control.enabled);
+    [settingsPanel.timer fire]; assert(row(@"Resolution").control.enabled);
+    assert(runtime_setting_word("graphics-window-res.txt", word, sizeof word) && !strncmp(word, "off", 3));
+    settings_show(0);
+
+    /* A start with it on: the window's canvas, not the saved pick (1080p + MetalFX). */
+    runtime_setting_save("graphics-window-res.txt", "on", "test");
+    assert(runtime_output_mode_set(OUTPUT_MODE_OFF));
+    runtime_setting_save("graphics-aspect.txt", "1.6", "test");   /* a saved 16:10 the window's shape wins over */
+    settingsWindowRes = 0; settings_restore_start(); settings_restore_ready();
+    assert(settingsWindowRes && settingsPendingOutput < 0 && settingsPendingAspect <= 0 && runtime_output_size_current() == window_fit() && !mfxup_output_enabled());
+    CGFloat sc = window.backingScaleFactor > 0 ? window.backingScaleFactor : 1;
+    assert(fabsf(runtime_aspect_ratio() - (float)(round(window.contentView.bounds.size.width * sc) / round(window.contentView.bounds.size.height * sc))) < 0.01f);
+    runtime_setting_remove("graphics-aspect.txt");
+    runtime_setting_save("graphics-window-res.txt", "off", "test");
+}
 static void stops_probe(void) {
     [NSApplication sharedApplication];
     __block int current = 20, last = -1; __block BOOL on = YES;
@@ -1160,174 +1400,271 @@ static void stops_probe(void) {
     slideOn = YES; settings_refresh_all(); assert(dim.control.enabled && dim.valueLabel.alphaValue == 1);
     puts("pass: slider stops");
 }
-/* The Display page's Resolution, MetalFX and Upscale to rows on the production panel, what reaches the graphics layer
-   (fakeMfxTarget: the flag "mfx_target", 0 the window) and graphics-mfx-target.txt, which the next start reads. */
-static void restore_output(int mode, const char *target) {   /* a start: the saved files, then the game's patches in */
-    settings_save_int("graphics-output.txt", mode, "test");
-    if (target) runtime_setting_save("graphics-mfx-target.txt", target, "test"); else runtime_setting_remove("graphics-mfx-target.txt");
-    assert(runtime_output_mode_set(OUTPUT_MODE_OFF));
-    fakeMfxTarget = 0xffffffffu; settings_restore_start(); settings_restore_ready();
+#if SETTINGS_HAS_BLUEPRINTS
+/* The 蓝图 page (blueprint_tab.h, Tears of the Kingdom 1.4.3) against the inbox's test/local-server.js (BLUEPRINTS_TEST_URL,
+   its /v1/shots). 我的蓝图: a save's history of two entries (one with the game's picture, one without), 分享 on the first
+   (the blueprint and the picture's JPEG on the site, byte for byte), its mark read back from the site, a save that changed
+   under the page (nothing sent). 网站分享: the shared one listed (mine), 选择 fetches it into the blueprints folder; with
+   no history in the game it says to load a save; with one (another slot's than the newest save) the dialog offers 排第一
+   and its 第 1 个, 第 2 个, the import is told the place picked and its SHA-256 and the outcome is shown; 取消 imports
+   nothing. Then 撤回分享. The dialog, the outcome and the import are the page's hooks, answered here.
+   BLUEPRINTS_TEST_PNG: pictures of the page (-mine, -site). */
+#include <CommonCrypto/CommonDigest.h>
+static NSData *bp_cai(uint8_t tag) {   /* a blueprint as the game keeps one: 6688 bytes, CmbAct, version 2, two parts */
+    NSMutableData *d = [NSMutableData dataWithLength:6688]; uint8_t *b = d.mutableBytes;
+    memcpy(b, "CmbAct", 6); b[8] = 2; b[9] = 2; b[10] = 1; b[0x1900] = tag;
+    const char *names[] = {"SpObj_WindGenerator_A_01", "AsbObj_WoodRectangle_A_LL_01"};
+    for (int i = 0; i < 2; i++) memcpy(b + 0xc + 0x118 * i + 0x98, names[i], strlen(names[i]));
+    float box[6] = {0, 0, 0, 3, 4, 0}; memcpy(b + 0x1800, box, sizeof box);
+    return d;
 }
-static void mfx_target_probe(void) {
-    assert(getenv("SETTINGS_TEST_DIR"));
-    unsetenv("TOTK_MFX"); unsetenv("TOTK_OUTPUT_RES"); unsetenv("TOTK_MFX_OUTPUT"); unsetenv("TOTK_MFX_UPSCALE");
-    mfxup_output_enabled(); mfxup_enabled();   /* their environment read once, here: off */
-    settings_test_output_init(); settings_test_aspect_init(16.0 / 9);
+static NSString *bp_sha(NSData *d) {
+    unsigned char h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(d.bytes, (CC_LONG)d.length, h);
+    NSMutableString *s = [NSMutableString string]; for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [s appendFormat:@"%02x", h[i]];
+    return s;
+}
+static NSData *bp_got(NSString *url) {   /* a GET from the local server, waited for */
+    __block NSData *got = nil; __block BOOL done = NO;
+    [[NSURLSession.sharedSession dataTaskWithURL:[NSURL URLWithString:url] completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+        got = !e && [(NSHTTPURLResponse *)r statusCode] == 200 ? data : nil; done = YES; }] resume];
+    wait_for(^BOOL { return done; });
+    return got;
+}
+static NSDictionary *bp_export_answer;   /* what the fake export answers */
+static void bp_fake_export(NSInteger index, void (^done)(NSDictionary *, NSString *)) {
+    NSDictionary *answer = bp_export_answer;
+    dispatch_async(dispatch_get_main_queue(), ^{ done(answer ? [answer dictionaryWithValuesForKeys:answer.allKeys] : nil, answer ? nil : [NSString stringWithFormat:@"no entry %ld", (long)index]); });
+}
+/* the 选择 dialog, the outcome and the import, answered here (blueprint_tab_ask / _tell / _import) */
+static NSArray<NSString *> *bp_asked;     /* the places the dialog offered */
+static NSInteger bp_answer;               /* the place the player picks, NSNotFound: 取消 */
+static NSString *bp_told;                 /* "title: text" of the last message */
+static NSDictionary *bp_import_got;       /* what the import was told (blueprint_import_args) */
+static NSInteger bp_ask(NSString *title, NSPopUpButton *where) {
+    NSMutableArray *titles = [NSMutableArray array]; for (NSMenuItem *i in where.itemArray) [titles addObject:i.title];
+    bp_asked = titles; (void)title;
+    if (bp_answer != NSNotFound) assert([where indexOfItemWithTag:bp_answer] >= 0);
+    return bp_answer;
+}
+static void bp_tell(NSString *title, NSString *text) { bp_told = [NSString stringWithFormat:@"%@: %@", title, text]; }
+/* the game's memory and the blueprints job for 选择 (blueprint_live_now): bp_memory_why set = the game holds no history
+   (the title screen); else bp_job answers blueprint_view with bp_live (nil: the job's live_error), or fails with bp_job_fails */
+static NSString *bp_memory_why, *bp_job_fails;
+static NSDictionary *bp_live;
+static int bp_memory_reads, bp_job_runs;
+static NSString *bp_memory(NSString *name, NSDictionary **stateOut, NSString **whyOut) {
+    bp_memory_reads++;
+    if (bp_memory_why) { *stateOut = nil; *whyOut = bp_memory_why; return nil; }
+    *stateOut = @{@"counter": @7}; *whyOut = nil;
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+}
+static void bp_job(NSString *file, void (^done)(NSDictionary *, NSString *)) {
+    bp_job_runs++; assert(file);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (bp_job_fails) { done(nil, bp_job_fails); return; }
+        NSMutableDictionary *answer = [blueprint_view mutableCopy]; [answer removeObjectForKey:@"live"];
+        if (bp_live) answer[@"live"] = bp_live; else answer[@"live_error"] = @"each blob is 6688 bytes";
+        blueprint_view = answer; done(answer, nil);
+    });
+}
+static NSString *bp_pick_answer;          /* the file 选择文件's panel answers (blueprint_tab_pick), nil: none picked */
+static int bp_picked;
+static NSString *bp_pick(void) { bp_picked++; return bp_pick_answer; }
+static void bp_import(void (^finished)(BOOL, NSString *)) {
+    bp_import_got = blueprint_import_args(blueprint_chosen()[@"path"], "/p");
+    dispatch_async(dispatch_get_main_queue(), ^{ finished(YES, @"Imported: entry 2 of the Autobuild history. Go and play it in the game!"); });
+}
+static void bp_picture(TOTKBlueprintsPage *page, const char *suffix) {
+    const char *png = getenv("BLUEPRINTS_TEST_PNG"); if (!png) return;
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+    NSView *v = settingsPanel; NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds]; [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+    NSString *path = [[@(png) stringByDeletingPathExtension] stringByAppendingFormat:@"-%s.png", suffix];
+    [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+    (void)page;
+}
+static void blueprints_probe(void) {
+    const char *dir = getenv("SETTINGS_TEST_DIR"), *server = getenv("BLUEPRINTS_TEST_URL"); assert(dir && server);
+    NSString *game = [@(dir) stringByAppendingPathComponent:@"bp/TOTK"];
+    assert([NSFileManager.defaultManager createDirectoryAtPath:game withIntermediateDirectories:YES attributes:nil error:nil]);
+    setenv("TOTK_BOARD_DIR", game.fileSystemRepresentation, 1); setenv("TOTK_SHOT_URL", server, 1);
+    setenv("TOTK_PROFILE_DIR", [game stringByAppendingPathComponent:@"profile"].fileSystemRepresentation, 1);   /* <data> = game */
+    setenv("TOTK_CONTROLS", [@(dir) stringByAppendingPathComponent:@"controls.txt"].UTF8String, 1);
+    NSString *base = [@(server) stringByDeletingLastPathComponent];   /* .../v1 */
+    /* the game's picture of the first entry: a 320x180 PNG with alpha, as the game writes them */
+    NSString *picture = [@(dir) stringByAppendingPathComponent:@"Draft_061.png"];
+    NSBitmapImageRep *png = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:320 pixelsHigh:180 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                                                                colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    for (int y = 0; y < 180; y++) for (int x = 0; x < 320; x++) { NSUInteger px[4] = {(NSUInteger)x * 255 / 320, 120, (NSUInteger)y * 255 / 180, 255}; [png setPixel:px atX:x y:y]; }
+    assert([[png representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:picture atomically:YES]);
+    NSData *first = bp_cai(1), *second = bp_cai(2);
+    blueprint_view = @{@"slot": @"slot_02", @"free": @1, @"files": @[], @"history": @[
+        @{@"index": @0, @"order": @0, @"favorite": @NO, @"picture": @30, @"parts": @2, @"size_m": @5.0, @"sha256": bp_sha(second)},
+        @{@"index": @1, @"order": @-1, @"favorite": @NO, @"picture": @-1},
+        @{@"index": @2, @"order": @1, @"favorite": @YES, @"picture": @61, @"parts": @2, @"size_m": @5.0, @"sha256": bp_sha(first), @"picture_file": picture,
+          @"actors": @[@{@"actor": @"SpObj_WindGenerator_A_01", @"count": @1}]},
+        /* the same blueprint again, no picture of the game's (an import): the site's stands in once it is shared */
+        @{@"index": @3, @"order": @2, @"favorite": @NO, @"picture": @72, @"parts": @2, @"size_m": @5.0, @"sha256": bp_sha(first)}]};
+    blueprint_read_at = [NSDate distantFuture];   /* no job: the view above stays */
+    blueprint_tab_export = bp_fake_export;
+    blueprint_tab_ask = bp_ask; blueprint_tab_tell = bp_tell; blueprint_tab_import = bp_import;
+    blueprint_live_memory = bp_memory; blueprint_read_job = bp_job;
     window = probe_window();
     window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
-    settings_show(1); assert(settingsOpen);
-    const BOOL native = !!(runtime_output_modes() & 1 << OUTPUT_MODE_NATIVE);   /* not Breath of the Wild 1.9.0 here (its canvas fixed at 1080p) */
-    NSArray<NSString *> *at1080 = @[@"Window", @"2560×1440", @"3840×2160", @"5120×2880"];
-
-    /* A 2K app: the render sizes it has; MetalFX off, Upscale to greyed out. */
-    if (native) assert(row(@"Resolution").stops && [row(@"Resolution").choices isEqualToArray:(@[@"720p", @"1080p", @"2K (2560×1440)"])]);
-    else assert([row(@"Resolution").choices isEqualToArray:@[@"1080p"]] && greyed(@"Resolution"));
-    stopped(@"Resolution", @"1080p"); assert(!switched(@"MetalFX") && !greyed(@"MetalFX") && greyed(@"Upscale to"));
-
-    /* 1080p + MetalFX: today's mode and both stages; the targets wider than 1080p, the window first. */
-    metalfx(YES);
-    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && mfxup_enabled() && fakeMfxTarget == 0);
-    assert(!greyed(@"Upscale to") && [row(@"Upscale to").choices isEqualToArray:at1080]); stopped(@"Upscale to", @"Window");
-    slide(@"Upscale to", @"3840×2160");
-    assert(fakeMfxTarget == mfx_target_pack(3840, 2160) && target_file() == mfx_target_pack(3840, 2160));
-    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled()); window_is(2160);
-    stopped(@"Upscale to", @"3840×2160");
-
-    /* MetalFX off: no fixed target left behind (it costs a 4K texture); on again: the target comes back. */
-    metalfx(NO);
-    assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0 && !mfxup_output_enabled() && !mfxup_enabled());
-    assert(greyed(@"Upscale to") && target_file() == mfx_target_pack(3840, 2160)); window_is(1080);
-    metalfx(YES);
-    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && fakeMfxTarget == mfx_target_pack(3840, 2160)); stopped(@"Upscale to", @"3840×2160");
-
-    if (native) {
-        /* A larger render drops a target no longer larger than it to the window. */
-        slide(@"Upscale to", @"2560×1440"); assert(fakeMfxTarget == mfx_target_pack(2560, 1440));
-        slide(@"Resolution", @"2K (2560×1440)");
-        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && switched(@"MetalFX") && fakeMfxTarget == 0 && target_file() == 0);
-        assert([row(@"Upscale to").choices isEqualToArray:(@[@"Window", @"3840×2160", @"5120×2880"])]); stopped(@"Upscale to", @"Window");
-        slide(@"Resolution", @"1080p"); assert(runtime_output_mode() == OUTPUT_MODE_METALFX && fakeMfxTarget == 0);   /* it stays dropped */
-#ifdef TOTK_GAME_V143
-        /* A 5K app (1.4.3): 4K + MetalFX is today's 4K to 5K, 5K has nothing larger, and the switch comes back at 2K. */
-        settings_test_output_cap(5120, 2880); settings_rebuild(); tick();
-        slide(@"Resolution", @"2K (2560×1440)"); assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX);
-        slide(@"Resolution", @"4K (3840×2160)");
-        assert([row(@"Resolution").choices isEqualToArray:(@[@"720p", @"1080p", @"2K (2560×1440)", @"4K (3840×2160)", @"5K (5120×2880)"])]);
-        assert(runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX && fakeMfxTarget == mfx_target_pack(5120, 2880));
-        assert(!mfxup_output_enabled() && !mfxup_enabled() && switched(@"MetalFX") && [row(@"Upscale to").choices isEqualToArray:@[@"5120×2880"]]);
-        stopped(@"Upscale to", @"5120×2880"); window_is(2880);
-        slide(@"Resolution", @"5K (5120×2880)");
-        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_5K && fakeMfxTarget == 0 && greyed(@"MetalFX") && !switched(@"MetalFX") && greyed(@"Upscale to"));
-        slide(@"Resolution", @"2K (2560×1440)");
-        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && switched(@"MetalFX") && fakeMfxTarget == 0);
-        settings_test_output_cap(2560, 1440); settings_rebuild(); tick();
-#endif
-        slide(@"Resolution", @"1080p"); metalfx(NO); assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
-    }
-#ifndef TOTK_GAME_V143
-    /* A 4K app on 1.2.1 and Breath of the Wild (slice 2): 4K + MetalFX is 1.4.3's 4K to 5K, a 3840x2160 canvas with both
-       MetalFX stages off and the fixed 5K target, so the switch is no longer greyed at 4K. Breath of the Wild 1.9.0 is an
-       automatic start here (its canvas is otherwise fixed at 1080p in this probe). */
-    if (!native) metalfx(NO);   /* 1.9.0 comes here from 1080p + MetalFX */
-    assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
-    settings_test_output_cap(3840, 2160); settings_rebuild(); tick();
-    assert([row(@"Resolution").choices isEqualToArray:(@[@"720p", @"1080p", @"2K (2560×1440)", @"4K (3840×2160)"])]);
-    slide(@"Resolution", @"4K (3840×2160)");
-    assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_4K && runtime_output_size_current() == SIZE(3840, 2160) && fakeMfxTarget == 0);
-    assert(!greyed(@"MetalFX") && !switched(@"MetalFX") && greyed(@"Upscale to"));
-    metalfx(YES);
-    assert(runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX && runtime_output_size_current() == SIZE(3840, 2160));
-    assert(fakeMfxTarget == mfx_target_pack(5120, 2880) && !mfxup_output_enabled() && !mfxup_enabled());
-    assert(!greyed(@"Upscale to") && [row(@"Upscale to").choices isEqualToArray:@[@"5120×2880"]]); stopped(@"Upscale to", @"5120×2880");
-    window_is(2880);
-    slide(@"Resolution", @"2K (2560×1440)");   /* the switch as it was left; 2K's window, the 5K target gone */
-    assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && switched(@"MetalFX") && fakeMfxTarget == 0);
-    slide(@"Resolution", @"4K (3840×2160)"); assert(runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX && fakeMfxTarget == mfx_target_pack(5120, 2880));
-    metalfx(NO); assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_4K && fakeMfxTarget == 0);   /* no 5K texture left behind */
-    slide(@"Resolution", @"1080p"); assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
-    /* 720p + MetalFX (slice 2: Breath of the Wild too, as 1.2.1 had it): the 1280x720 canvas, both stages on, a fixed
-       target above it; on 1.9.0 the first present's start rule keeps MetalFX on a canvas up to 1920 wide. */
-    slide(@"Resolution", @"720p"); metalfx(YES);
-    assert(!greyed(@"MetalFX") && runtime_output_mode() == OUTPUT_MODE_720P_METALFX && runtime_output_size_current() == SIZE(1280, 720));
-    assert(mfxup_output_enabled() && mfxup_enabled() && fakeMfxTarget == 0);
-    assert([row(@"Upscale to").choices isEqualToArray:(@[@"Window", @"1920×1080", @"2560×1440", @"3840×2160", @"5120×2880"])]);
-    slide(@"Upscale to", @"1920×1080"); assert(fakeMfxTarget == mfx_target_pack(1920, 1080) && runtime_output_mode() == OUTPUT_MODE_720P_METALFX);
-#ifdef GAME_BOTW190
-    /* The first present runs botw_output_tick once, and the 4K check below needs that run; here its test for keeping
-       MetalFX (output_mfx_canvas), which that tick applies, on this canvas. */
-    int settings_test_output_mfx_canvas(void);
-    assert(settings_test_output_mfx_canvas() && mfxup_output_enabled() && runtime_output_mode() == OUTPUT_MODE_720P_METALFX);
-#endif
-    fakeMfxTarget = 0xffffffffu;
-    assert(runtime_output_mode_set(OUTPUT_MODE_720P_METALFX) && fakeMfxTarget == 0 && mfxup_output_enabled() && mfxup_enabled());
-    metalfx(NO); assert(runtime_output_mode() == OUTPUT_MODE_720P && fakeMfxTarget == 0 && !mfxup_output_enabled());
-    slide(@"Resolution", @"1080p"); assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
-    settings_test_output_cap(2560, 1440); settings_rebuild(); tick();
-#endif
+    g_settings_page = SETTINGS_PAGE_BLUEPRINTS; settings_show(1);
+    TOTKBlueprintsPage *page = (TOTKBlueprintsPage *)settingsPanel.pages[SETTINGS_PAGE_BLUEPRINTS];
+    assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_BLUEPRINTS && !page.hidden);
+    assert([[settingsPanel.tabs labelForSegment:settings_page_tab(SETTINGS_PAGE_BLUEPRINTS)] isEqualToString:@"Blueprints"]);
+    /* 网站分享 first: nothing shared yet */
+    wait_for(^BOOL { return page.siteList != nil; });
+    assert(blueprint_tab_view == BLUEPRINT_VIEW_SITE && page.siteButton.state == NSControlStateValueOn && page.cells.count == 0);
+    assert([page.status.stringValue isEqualToString:@"No one has shared a blueprint yet"]);
+    assert([settingsPanel.controllerTargets[0] isEqual:page.siteButton] && [settingsPanel.controllerTargets[1] isEqual:page.mineButton]);   /* no file import, no 导入到 */
+    /* 我的蓝图 */
+    [page.mineButton performClick:nil];
+    wait_for(^BOOL { return page.shared != nil && page.cells.count == 3; });   /* no board id yet: nothing shared, nothing asked */
+    TOTKBlueprintCell *newest = page.cells[0], *older = page.cells[1];
+    assert([newest.row[@"index"] isEqual:@0] && [older.row[@"index"] isEqual:@2]);   /* newest first */
+    assert([older.button.title isEqualToString:@"Share"] && older.button.enabled && [newest.button.title isEqualToString:@"Share"]);
+    assert([page.state.stringValue containsString:@"slot_02"] && [page.state.stringValue containsString:@"3 / 30"]);
+    BOOL (^pictured)(NSUInteger) = ^BOOL(NSUInteger i) {   /* a tile showing a picture */
+        for (NSView *box in page.cells[i].subviews) for (NSView *v in box.subviews) if ([v isKindOfClass:NSImageView.class] && ((NSImageView *)v).image) return YES;
+        return NO; };
+    assert(pictured(1) && !pictured(2));   /* the game's picture; the import has none (nothing on the site yet) */
+    assert([settingsPanel.controllerTargets containsObject:older.button]);
+    /* 分享 on the entry with the picture: the blueprint and its picture on the site */
+    bp_export_answer = @{@"sha256": bp_sha(first), @"cai": [first base64EncodedStringWithOptions:0], @"picture_file": picture};
+    [older.button performClick:nil];
+    wait_for(^BOOL { return page.shared[bp_sha(first)] != nil; });
+    NSString *shareId = page.shared[bp_sha(first)], *me = totk_board_id(NO);
+    assert(me && [older.button.title isEqualToString:@"Take back"] && [page.state.stringValue containsString:@"Shared"]);
+    NSData *list = bp_got([base stringByAppendingString:@"/blueprints?game=totk"]);
+    NSDictionary *listed = [NSJSONSerialization JSONObjectWithData:list options:0 error:nil][@"data"][@"blueprints"][0];
+    assert([listed[@"id"] isEqual:shareId] && [listed[@"picture"] boolValue] && [listed[@"parts"] isEqual:@2] && ![listed[@"me"] boolValue]);
+    assert(!bp_got([NSString stringWithFormat:@"%@/blueprints/%@?what=cai", base, shareId]));   /* no download without the game's id */
+    assert([bp_got([NSString stringWithFormat:@"%@/blueprints/%@?what=cai&me=%@", base, shareId, me]) isEqual:first]);
+    NSData *thumb = bp_got([NSString stringWithFormat:@"%@/blueprints/%@?what=thumb", base, shareId]);
+    assert(thumb.length > 3 && ((const uint8_t *)thumb.bytes)[0] == 0xff && ((const uint8_t *)thumb.bytes)[1] == 0xd8);
+    NSBitmapImageRep *back = [NSBitmapImageRep imageRepWithData:thumb]; assert(back.pixelsWide == 320 && back.pixelsHigh == 180);
+    /* the mark read back from the site (the page shown again a minute later) */
+    page.shared = nil; page.fetchedAt = 0; [page refresh];
+    wait_for(^BOOL { return page.shared != nil && !page.fetching; });
+    assert([page.shared[bp_sha(first)] isEqual:shareId] && page.shared.count == 1 && older.layer.borderWidth == 2);
+    /* the save changed under the page: nothing sent */
+    bp_export_answer = @{@"sha256": bp_sha(bp_cai(9)), @"cai": [bp_cai(9) base64EncodedStringWithOptions:0]};
+    [newest.button performClick:nil];
+    wait_for(^BOOL { return ![page.busy containsObject:bp_sha(second)]; });
+    assert([page.state.stringValue containsString:@"The save just changed"] && !page.shared[bp_sha(second)]);
+    bp_picture(page, "mine");
+    /* 网站分享: the shared one, the player's own; 选择 fetches it into the blueprints folder */
+    [page.siteButton performClick:nil];
+    wait_for(^BOOL { return page.siteList.count == 1 && page.cells.count == 1 && !page.siteFetching; });
+    TOTKBlueprintCell *shared = page.cells[0];
+    assert(shared.site && [shared.row[@"id"] isEqual:shareId] && [shared.row[@"me"] boolValue] && [shared.button.title isEqualToString:@"Choose"]);
+    NSString *fetched = [[game stringByAppendingPathComponent:@"blueprints"] stringByAppendingPathComponent:[NSString stringWithFormat:@"shared-%@.cai", shareId]];
+    /* no history in the game yet (the title screen): read from its memory at the press, told why; nothing asked or imported */
+    bp_asked = nil; bp_told = nil; bp_import_got = nil; bp_answer = NSNotFound;
+    bp_memory_why = @"the game has no game data yet"; bp_memory_reads = 0; bp_job_runs = 0;
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_told != nil && ![page.busy containsObject:shareId]; });
+    assert([blueprint_file isEqual:fetched] && [[NSData dataWithContentsOfFile:fetched] isEqual:first]);
+    assert([bp_told hasPrefix:@"Not yet: The game's Autobuild history could not be read (the game has no game data yet)."]);
+    assert(!bp_asked && !bp_import_got && bp_memory_reads == 1 && bp_job_runs == 0);
+    /* in the game, the job fails, or cannot read what the game holds: told so, in its words; nothing asked */
+    bp_memory_why = nil; bp_job_fails = @"No module named tools.builder_jobs"; bp_told = nil;
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_told != nil && ![page.busy containsObject:shareId]; });
+    assert([bp_told isEqualToString:@"Not yet: Reading the history failed: No module named tools.builder_jobs"] && !bp_asked && !bp_import_got);
+    bp_job_fails = nil; bp_live = nil; bp_told = nil;
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_told != nil && ![page.busy containsObject:shareId]; });
+    assert([bp_told hasPrefix:@"Not yet: The game's Autobuild history could not be read (each blob is 6688 bytes)."] && !bp_asked && !bp_import_got);
+    /* the player in the game, the page's last answer from before (user 2026-12-07: a player in the game was told there was
+       none): the press reads the game's history now, and the dialog offers its places, 排第一 and 第 1, 第 2. The game
+       holds another slot's history than the newest save. */
+    assert(!blueprint_live_view());
+    bp_live = @{@"free": [NSNull null], @"history": @[
+        @{@"index": @0, @"order": @1, @"favorite": @NO, @"picture": @40, @"parts": @3, @"sha256": bp_sha(bp_cai(5))},
+        @{@"index": @1, @"order": @0, @"favorite": @YES, @"picture": @41, @"parts": @2, @"sha256": bp_sha(bp_cai(6))}]};
+    assert([shared.button.title isEqualToString:@"Choose"] && shared.button.enabled);   /* chosen before: can be chosen again */
+    bp_told = nil; bp_answer = 0;   /* 第 2 个: entry 0 */
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_told != nil; });
+    [page refresh];
+    assert([page.state.stringValue containsString:@"The game's Autobuild history 2 / 30"]);
+    assert([bp_asked isEqualToArray:(@[@"First (the history is full: the oldest that is not a favourite goes)",
+                                       @"#1 (in place of it: 2 parts, a favourite)", @"#2 (in place of it: 3 parts)"])]);
+    assert([bp_import_got isEqual:(@{@"file": fetched, @"profile": @"/p", @"replace": @0, @"expect": bp_sha(bp_cai(5))})]);
+    assert([bp_told isEqualToString:@"Imported: Imported: entry 2 of the Autobuild history. Go and play it in the game!"]);
+    /* 取消: nothing imported */
+    bp_asked = nil; bp_told = nil; bp_import_got = nil; bp_answer = NSNotFound;
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_asked != nil && ![page.busy containsObject:shareId] && [page.state.stringValue containsString:@"Not imported"]; });
+    assert(!bp_import_got && !bp_told);
+    /* 选择文件 (user 2026-12-06: "还是支持 文件安装吧 流程和 网站一样，添加一个按钮 选择文件 然后继续选择 位置"): a .cai file on
+       this Mac goes the same way: checked, then the same places, then the live import with that file */
+    blueprint_tab_pick = bp_pick;
+    assert([page.fileButton.title isEqualToString:@"Choose a file"] && [settingsPanel.controllerTargets containsObject:page.fileButton]);
+    NSString *previous = blueprint_file;
+    bp_pick_answer = nil; bp_picked = 0; bp_asked = nil; bp_told = nil; bp_import_got = nil;
+    [page.fileButton performClick:nil];   /* nothing picked: nothing asked or imported */
+    assert(bp_picked == 1 && !bp_asked && !bp_told && !bp_import_got && [blueprint_file isEqual:previous]);
+    NSString *notOne = [@(dir) stringByAppendingPathComponent:@"bp/not-a-blueprint.cai"];
+    [[NSData dataWithBytes:"CmbAct" length:6] writeToFile:notOne atomically:YES];   /* the right start, the wrong size */
+    bp_pick_answer = notOne; bp_answer = NSNotFound;
+    [page.fileButton performClick:nil];
+    assert([bp_told isEqualToString:@"Not a blueprint: not-a-blueprint.cai is not one of the game's blueprint files (.cai)."]);
+    assert(!bp_asked && !bp_import_got && [blueprint_file isEqual:previous]);
+    NSMutableData *exported = [bp_cai(9) mutableCopy]; [exported increaseLengthBy:24];   /* a save editor's export: + the camera */
+    NSString *mine = [@(dir) stringByAppendingPathComponent:@"bp/blueprint_1695015365351.cai"];
+    [exported writeToFile:mine atomically:YES];
+    bp_pick_answer = mine; bp_told = nil; bp_answer = 1;   /* 第 1 个: entry 1 */
+    [page.fileButton performClick:nil];
+    wait_for(^BOOL { return bp_told != nil; });
+    assert([bp_asked isEqualToArray:(@[@"First (the history is full: the oldest that is not a favourite goes)",
+                                       @"#1 (in place of it: 2 parts, a favourite)", @"#2 (in place of it: 3 parts)"])]);
+    assert([blueprint_file isEqual:mine]);
+    assert([bp_import_got isEqual:(@{@"file": mine, @"profile": @"/p", @"replace": @1, @"expect": bp_sha(bp_cai(6))})]);
+    assert([bp_told hasPrefix:@"Imported: "]);
+    bp_pick_answer = mine; bp_asked = nil; bp_told = nil; bp_import_got = nil; bp_answer = NSNotFound;   /* 取消 */
+    [page.fileButton performClick:nil];
+    wait_for(^BOOL { return bp_asked != nil && [page.state.stringValue containsString:@"Not imported"]; });
+    assert(!bp_import_got && !bp_told);
+    assert([settingsPanel.controllerTargets containsObject:shared.button] && [settingsPanel.controllerTargets containsObject:page.mineButton]);
+    bp_picture(page, "site");
+    /* 撤回分享 */
+    [page.mineButton performClick:nil];
+    wait_for(^BOOL { return page.cells.count == 3 && page.cells[1].button.enabled; });
+    older = page.cells[1];
+    wait_for(^BOOL { return pictured(2); });   /* the import: the shared one's picture from the site */
+    [older.button performClick:nil];
+    wait_for(^BOOL { return page.shared[bp_sha(first)] == nil && ![page.busy containsObject:bp_sha(first)]; });
+    assert([older.button.title isEqualToString:@"Share"] && [page.state.stringValue containsString:@"Taken back"]);
+    list = bp_got([base stringByAppendingString:@"/blueprints?game=totk"]);
+    assert([[NSJSONSerialization JSONObjectWithData:list options:0 error:nil][@"data"][@"blueprints"] count] == 0);
+    /* shared before the game drew its picture: the site has none; once the save has the picture, the page sends it */
+    bp_export_answer = @{@"sha256": bp_sha(second), @"cai": [second base64EncodedStringWithOptions:0]};
+    [page.cells[0].button performClick:nil];
+    wait_for(^BOOL { return page.shared[bp_sha(second)] != nil && ![page.busy containsObject:bp_sha(second)]; });
+    NSString *bareId = page.shared[bp_sha(second)];
+    NSDictionary *(^siteRow)(void) = ^NSDictionary *{
+        NSData *l = bp_got([base stringByAppendingString:@"/blueprints?game=totk"]);
+        return [NSJSONSerialization JSONObjectWithData:l options:0 error:nil][@"data"][@"blueprints"][0]; };
+    assert([siteRow()[@"id"] isEqual:bareId] && ![siteRow()[@"picture"] boolValue]);
+    page.fetchedAt = 0; [page refresh];
+    wait_for(^BOOL { return !page.fetching && [page.bare containsObject:bp_sha(second)]; });
+    NSMutableArray *history = [blueprint_view[@"history"] mutableCopy];   /* the game saved: entry 0 has its picture now */
+    NSMutableDictionary *drawn = [history[0] mutableCopy]; drawn[@"picture_file"] = picture; history[0] = drawn;
+    NSMutableDictionary *saved = [blueprint_view mutableCopy]; saved[@"history"] = history; blueprint_view = saved;
+    bp_export_answer = @{@"sha256": bp_sha(second), @"cai": [second base64EncodedStringWithOptions:0], @"picture_file": picture};
+    [page refresh];
+    wait_for(^BOOL { return ![page.bare containsObject:bp_sha(second)]; });
+    assert([siteRow()[@"id"] isEqual:bareId] && [siteRow()[@"picture"] boolValue]);   /* the same share, now with its picture */
+    assert([page.pictureTried containsObject:bp_sha(second)]);
     settings_show(0);
-
-    /* A start: an old save (no target file) comes back as the same picture; a saved target comes back. */
-    restore_output(OUTPUT_MODE_METALFX, NULL);
-    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && fakeMfxTarget == 0);
-    restore_output(OUTPUT_MODE_METALFX, "3840x2160");
-    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && fakeMfxTarget == mfx_target_pack(3840, 2160));
-    window_is(2160);   /* the window follows the target, as the panel's pick does */
-    if (native) {   /* the panel open while the saved mode comes in: Upscale to's stops follow the new render size */
-        settings_show(1); assert(settingsOpen);
-        restore_output(OUTPUT_MODE_OFF, NULL); tick(); assert([row(@"Upscale to").choices isEqualToArray:at1080]);
-        restore_output(OUTPUT_MODE_NATIVE_METALFX, NULL); tick();
-        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && [row(@"Upscale to").choices isEqualToArray:(@[@"Window", @"3840×2160", @"5120×2880"])]);
-        settings_show(0);
-    }
-    restore_output(OUTPUT_MODE_OFF, "3840x2160");   /* kept for when MetalFX is on, nothing upscaled now */
-    assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0 && target_file() == mfx_target_pack(3840, 2160));
-    /* A save of 4K + MetalFX to 5K (from 1.4.3's pop-up, or slice 2's 1.2.1 and Breath of the Wild) in a 4K app. */
-    settings_test_output_cap(3840, 2160);
-    restore_output(OUTPUT_MODE_4K_TO_5K_METALFX, NULL);
-    assert(runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX && runtime_output_size_current() == SIZE(3840, 2160));
-    assert(fakeMfxTarget == mfx_target_pack(5120, 2880) && !mfxup_output_enabled() && !mfxup_enabled());
-#ifdef GAME_BOTW190
-    /* Then the game's first present: 1.9.0 turns MetalFX off on a canvas above 1080p that is not native 2K's (#1806).
-       This mode uses only the fixed target, which that rule leaves alone. The window stage, left on here as a start
-       with TOTK_MFX_OUTPUT would have it, shows the rule ran. */
-    void settings_test_output_first_present(void);
-    mfxup_output_set(1);
-    settings_test_output_first_present();
-    assert(!mfxup_output_enabled() && fakeMfxTarget == mfx_target_pack(5120, 2880) && runtime_output_mode() == OUTPUT_MODE_4K_TO_5K_METALFX);
-#endif
-    /* The runtime itself sends the fixed 5K target with the mode and takes it back with any other (as 1.4.3 always did),
-       not only the settings layer after it. */
-    fakeMfxTarget = 0xffffffffu;
-    assert(runtime_output_mode_set(OUTPUT_MODE_4K_TO_5K_METALFX) && fakeMfxTarget == mfx_target_pack(5120, 2880));
-    assert(runtime_output_mode_set(OUTPUT_MODE_NATIVE_4K) && fakeMfxTarget == 0 && runtime_output_mode() == OUTPUT_MODE_NATIVE_4K);
-    settings_test_output_cap(2560, 1440);
-    /* A target file that is not one of the stops, or not one for 1080p, means the window. */
-    const char *bad[] = {"abc", "9999x9999", "1280x720", "1920x1080"};   /* the last: in the list, not larger than the 1080p render */
-    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
-        restore_output(OUTPUT_MODE_METALFX, bad[i]);
-        assert(runtime_output_mode() == OUTPUT_MODE_METALFX && fakeMfxTarget == 0);
-    }
-    /* TOTK_MFX_OUTPUT decides the picture: the saved target is not read either. */
-    setenv("TOTK_MFX_OUTPUT", "1", 1);
-    assert(settingsMfxTarget == 0);   /* the precondition: a target read from the file shows below, leftover state cannot hide one */
-    restore_output(OUTPUT_MODE_METALFX, "3840x2160");
-    assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0xffffffffu);   /* nothing sent: it stays 0 */
-    for (TOTKSettingRow *r in settings_rows()) if ([r.title isEqualToString:@"Upscale to"]) assert(r.get() == 0);   /* nor kept for the panel */
-    unsetenv("TOTK_MFX_OUTPUT");
-    /* The VR page keeps today's resolution pop-up (1.4.3's labels checked); a plain mode picked there leaves no fixed
-       target behind. */
-    restore_output(OUTPUT_MODE_METALFX, "3840x2160"); assert(fakeMfxTarget == mfx_target_pack(3840, 2160));
-    fakeVrEnabled = 1;
-    TOTKSettingRow *vr = nil; for (TOTKSettingRow *r in settings_rows()) if ([r.title isEqualToString:@"Game render resolution"]) vr = r;
-    assert(vr && !vr.stops && vr.set);
-#ifdef TOTK_GAME_V143
-    assert(([vr.choices isEqualToArray:(@[@"720p", @"720p + MetalFX upscaling", @"1080p", @"1080p + MetalFX upscaling",
-                                          @"2K (2560×1440)", @"2K + MetalFX upscaling (4K screens)"])]));
-#endif
-    vr.set(OUTPUT_MODE_OFF); assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);
-    fakeVrEnabled = 0;
-    puts("pass: mfx target rows");
 }
+#endif
+#include "phone_rows_probe.h"
+
 int main(int argc, const char **argv) { @autoreleasepool {
     setenv("TOTK_BOARD_URL", "http://127.0.0.1:9/v1/board", 1);   /* the 排行榜 page reads no real board in a test */
     setenv("TOTK_SHOT_URL", "http://127.0.0.1:9/v1/shots", 1);    /* nor the 截图分享 page real pictures */
@@ -1381,10 +1718,14 @@ int main(int argc, const char **argv) { @autoreleasepool {
     snprintf(fakeUsers[0].name, sizeof fakeUsers[0].name, "Local");
     snprintf(fakeUsers[1].name, sizeof fakeUsers[1].name, "Zelda");
     for (int i = 0; i < 2; i++) { arc4random_buf(&fakeUsers[i].lo, sizeof fakeUsers[i].lo); arc4random_buf(&fakeUsers[i].hi, sizeof fakeUsers[i].hi); }
-    if (argc == 2 && !strcmp(argv[1], "mfx-target")) { mfx_target_probe(); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "window-res")) { window_res_probe(); puts("pass: window resolution switch"); return 0; }
+#if SETTINGS_HAS_BLUEPRINTS
+    if (argc == 2 && !strcmp(argv[1], "blueprints")) { blueprints_probe(); puts("pass: blueprints page with the server"); return 0; }
+#endif
     if (argc == 2 && !strcmp(argv[1], "shots")) { shots_probe(); puts(getenv("SHOTS_TEST_URL") ? "pass: screenshots page with pictures" : "pass: screenshots page"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "nick")) { nick_probe(); puts(getenv("NICK_TEST_URL") ? "pass: nickname with the server" : "pass: nickname"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "contrib")) { contrib_probe(); puts(getenv("CONTRIB_TEST_URL") ? "pass: contribution page with the server" : "pass: contribution page"); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "phone")) { phone_rows_probe(); puts("pass: phone controller on the input page"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "dsu")) {
         window=probe_window();window.contentView=[[TOTKInputView alloc] initWithFrame:NSMakeRect(0,0,1280,720)];
         g_settings_page=SETTINGS_PAGE_INPUT;settings_show(1);
@@ -1459,8 +1800,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     runtime_input_key_synthetic(18, 1); runtime_input_key_synthetic(18, 1); tick(); runtime_input_key_synthetic(18, 0); tick();
     assert(settingsOpen && fakeSettingsCapture && settingsPanel && !settingsPanel.hidden && settingsPanel.superview == window.contentView);
     assert(NSContainsRect(window.contentView.bounds, settingsPanel.frame));
-    assert(settingsPanel.allRows.count == 34 + 3*TOTK_V143 + 2*BOTW_V190 + ((TOTK_V143 || BOTW_V190) && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129; BotW 1.9.0) */   /* 17 (anisotropy last on the display page, controller
-                                                                 background input on the input page), the user page's
+    assert(settingsPanel.allRows.count == 36 + 4*TOTK_V143 + 3*BOTW_V190 + 4*SETTINGS_HAS_CLARITY + ((TOTK_V143 || BOTW_V190) && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129; BotW 1.9.0), + the 画面清晰度 page's four (1.4.3) */   /* 18 (anisotropy last on the display page, the phone controller and
+                                                                 controller background input on the input page), the user page's
                                                                  two, then the effects page: FOV, two distances, shadows,
                                                                  depth of field, FXAA, sharpening and effect switches
                                                                  (1.4.3, and Breath of the Wild 1.9.0 with its shadow
@@ -1517,6 +1858,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     shows(@"Frame lock", @"Off");
     pick(@"Frame lock", @"30 fps"); assert(fakeLock == 30);
     pick(@"Frame lock", @"40 fps"); assert(fakeLock == 40);
+    pick(@"Frame lock", @"45 fps"); assert(fakeLock == 45);   /* user 2026-12-02 "添加 45帧 支持" */
     pick(@"Frame lock", @"60 fps"); assert(fakeLock == 60);
     pick(@"Frame lock", @"72 fps"); assert(fakeLock == 72);
     pick(@"Frame lock", @"90 fps"); assert(fakeLock == 90);
@@ -1540,54 +1882,40 @@ int main(int argc, const char **argv) { @autoreleasepool {
     pick(@"Frame interpolation", @"40+40"); assert(mfx_requested() == MFX_40);
     pick(@"Frame interpolation", @"50+50"); assert(mfx_requested() == MFX_50);
     pick(@"Frame interpolation", @"60+60"); assert(mfx_requested() == MFX_60);
-    assert(menu(@"Frame interpolation").numberOfItems == 6 && menu(@"Frame lock").numberOfItems == 7);
+    assert(menu(@"Frame interpolation").numberOfItems == 6 && menu(@"Frame lock").numberOfItems == 8);
     pick(@"Frame interpolation", @"Off"); mfx_latch(); assert(!mfx_enabled());
 
-    /* Resolution, MetalFX, Upscale to: the render size, the switch, the size MetalFX upscales to. 1080p without MetalFX
-       at the start; Upscale to greyed out while MetalFX is off. */
-    mfxup_output_set(0); mfxup_set(0); stopped(@"Resolution", @"1080p");
-    assert(!switched(@"MetalFX") && greyed(@"Upscale to"));
+    /* Resolution: the player picks; 1080p without MetalFX at the start. */
+    mfxup_output_set(0); mfxup_set(0); shows(@"Resolution", @"1080p");
     BOOL nativeResolution = !!(runtime_output_modes() & (1 << OUTPUT_MODE_NATIVE));
     if (nativeResolution) {
-    BOOL mfx720 = !!(runtime_output_modes() & (1 << OUTPUT_MODE_720P_METALFX));   /* every game once its picture is switchable */
-    assert(row(@"Resolution").stops && [row(@"Resolution").choices isEqualToArray:(@[@"720p", @"1080p", @"2K (2560×1440)"])]);
-    slide(@"Resolution", @"720p");
+    BOOL mfx720 = !!(runtime_output_modes() & (1 << OUTPUT_MODE_720P_METALFX));   /* Tears of the Kingdom; not Breath of the Wild */
+    assert(menu(@"Resolution").numberOfItems == 5 + mfx720 && [menu(@"Resolution").itemTitles.firstObject isEqualToString:@"720p"]);
     if (mfx720) {
-    metalfx(YES);   /* the 720p canvas, MetalFX scaling it to a 1080p window */
+    pick(@"Resolution", @"720p + MetalFX upscaling");   /* the 720p canvas, MetalFX scaling it to a 1080p window */
     assert(runtime_output_mode() == OUTPUT_MODE_720P_METALFX && mfxup_output_enabled() && runtime_output_size_current() == SIZE(1280, 720));
     window_is(1080);
-    metalfx(NO);
-    } else assert(greyed(@"MetalFX") && !runtime_output_mode_set(OUTPUT_MODE_720P_METALFX));
-    assert(runtime_output_mode() == OUTPUT_MODE_720P && !mfxup_output_enabled() && runtime_output_size_current() == SIZE(1280, 720));
+    } else assert(!runtime_output_mode_set(OUTPUT_MODE_720P_METALFX));
+    pick(@"Resolution", @"720p"); assert(runtime_output_mode() == OUTPUT_MODE_720P && !mfxup_output_enabled() && runtime_output_size_current() == SIZE(1280, 720));
     window_is(720);
-    slide(@"Resolution", @"1080p");
     } else {
-        assert(!row(@"Resolution").stops && [row(@"Resolution").choices isEqualToArray:@[@"1080p"]] && greyed(@"Resolution"));
+        assert(menu(@"Resolution").numberOfItems == 2);
+        assert([menu(@"Resolution") indexOfItemWithTitle:@"720p"] < 0);
         assert(!runtime_output_mode_set(OUTPUT_MODE_720P) && !runtime_output_mode_set(OUTPUT_MODE_720P_METALFX) && !runtime_output_mode_set(OUTPUT_MODE_NATIVE));
     }
-    metalfx(YES);
+    pick(@"Resolution", @"1080p + MetalFX upscaling");
     assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && runtime_output_size_current() == SIZE(1920, 1080));
-    assert(!greyed(@"Upscale to")); stopped(@"Upscale to", @"Window");
-    window_is(1440);
-    metalfx(NO);
     if (nativeResolution) {
-    slide(@"Resolution", @"2K (2560×1440)");
+    pick(@"Resolution", @"2K (2560×1440)");
     assert(runtime_output_mode() == OUTPUT_MODE_NATIVE && !mfxup_output_enabled() && runtime_output_size_current() == SIZE(2560, 1440));
     window_is(1440);   /* the window takes the picked size at once */
-    slide(@"Resolution", @"1080p");
     }
+    pick(@"Resolution", @"1080p");
     assert(runtime_output_mode() == OUTPUT_MODE_OFF && !mfxup_output_enabled() && runtime_output_size_current() == SIZE(1920, 1080));
     window_is(1080);
     if (nativeResolution) {
-        settings_test_output_size(2560, 1440); stopped(@"Resolution", @"2K (2560×1440)");   /* set elsewhere: shown */
+        settings_test_output_size(2560, 1440); shows(@"Resolution", @"2K (2560×1440)");   /* set elsewhere: shown */
         settings_test_output_size(1920, 1080);
-    }
-    /* The controller steps the slider one stop and keeps its place on the row though the rows are made again. */
-    if (nativeResolution) {
-        NSUInteger at = [settingsPanel.rows indexOfObject:row(@"Resolution")]; assert(at != NSNotFound);
-        settingsPanel.controllerIndex = (NSInteger)at; [settingsPanel controllerChange:1 select:NO]; tick();
-        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE && settingsPanel.controllerIndex == (NSInteger)[settingsPanel.rows indexOfObject:row(@"Resolution")]);
-        [settingsPanel controllerChange:-1 select:NO]; tick(); assert(runtime_output_mode() == OUTPUT_MODE_OFF); window_is(1080);
     }
 
     /* Aspect ratio: fixed at 16:9 while the game cannot change it; offered once its code is in (the next opening). */
@@ -1607,14 +1935,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
     tick(); shaped(16.0 / 9);
     /* 2K + MetalFX for a 4K screen: the 2K canvas, the MetalFX output stage on, a 3840x2160 window (as far as the screen holds). */
     if (nativeResolution) {
-    slide(@"Resolution", @"2K (2560×1440)"); metalfx(YES);
+    pick(@"Resolution", @"2K + MetalFX upscaling (4K screens)");
     assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && runtime_output_size_current() == SIZE(2560, 1440) && mfxup_output_enabled());
     window_is(2160);
-    metalfx(NO); assert(runtime_output_mode() == OUTPUT_MODE_NATIVE && !mfxup_output_enabled());
+    pick(@"Resolution", @"2K (2560×1440)"); assert(runtime_output_mode() == OUTPUT_MODE_NATIVE && !mfxup_output_enabled());
     window_is(1440);
-    slide(@"Resolution", @"1080p");
-    } else assert(![row(@"Resolution").choices containsObject:@"2K (2560×1440)"]);
-    assert(runtime_output_size_current() == SIZE(1920, 1080)); window_is(1080);
+    } else assert([menu(@"Resolution") indexOfItemWithTitle:@"2K + MetalFX upscaling (4K screens)"] < 0);
+    pick(@"Resolution", @"1080p"); assert(runtime_output_size_current() == SIZE(1920, 1080)); window_is(1080);
 
     /* Switches. */
     /* Edge smoothing: off / fast (one compute pass) / MetalFX (after ishaanzee's fork, 94f13c98). */
@@ -1727,6 +2054,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
     pick(@"Anti-aliasing method", @"FXAA"); tick(); pick(@"Anti-aliasing quality", @"Quality"); assert(fakeFxaaQuality == 1 && atomic_load(&g_fin_fxaa_quality));
     pick(@"Anti-aliasing method", @"SMAA"); tick(); assert(!atomic_load(&g_fin_fxaa_quality));   /* never alongside SMAA */
     pick(@"Sharpening", @"75%"); assert(fakeSharpen == 75 && !strcmp(savedName, "graphics-sharpen.txt") && !strcmp(savedWord, "75"));
+    /* The colour filter (user 2026-12-11: "放在第一行"): the page's first row; greyed without a filter file. */
+    assert([[(TOTKSettingRow *)settings_effect_rows()[0] title] isEqualToString:@"Colour filter (color-filter.cube)"]);
+    shows(@"Colour filter (color-filter.cube)", @"Off (as the game has it)");
+    pick(@"Colour filter (color-filter.cube)", @"50%"); assert(fakeLut == 50 && !strcmp(savedName, "graphics-lut.txt") && !strcmp(savedWord, "50"));
+    press(18); fakeLutFile = -1; press(18); assert(settingsOpen && !menu(@"Colour filter (color-filter.cube)").enabled);
+    shows(@"Colour filter (color-filter.cube)", @"No filter file");
+    press(18); fakeLutFile = 1; press(18); assert(settingsOpen && menu(@"Colour filter (color-filter.cube)").enabled);
     press(18); fakeFxaaReplaced = 1; press(18);
     assert(settingsOpen && !menu(@"Anti-aliasing method").enabled && !menu(@"Anti-aliasing quality").enabled);
     shows(@"Anti-aliasing method", @"MetalFX replaces it"); shows(@"Anti-aliasing quality", @"MetalFX replaces it"); assert(menu(@"Sharpening").enabled);
@@ -1736,9 +2070,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     pick(@"Shadow resolution", @"2048 per cascade"); [settingsPanel selectPage:SETTINGS_PAGE_EFFECTS]; tick();
     removedAll[0] = 0; [settingsPanel.effectsButtons[0] performClick:nil]; tick();
     assert(!runtime_shadow_res_saved() && fakeFxOn[0] && strstr(removedAll, "shadows.txt ") && strstr(removedAll, "graphics-effects.txt "));
-    assert(fakeFxaa && !fakeSmaa && !fakeFxaaQuality && fakeSmaaQuality == 2 && !atomic_load(&g_fin_fxaa_quality) && !fakeSharpen);
+    assert(fakeFxaa && !fakeSmaa && !fakeFxaaQuality && fakeSmaaQuality == 2 && !atomic_load(&g_fin_fxaa_quality) && !fakeSharpen && !fakeLut);
     for (const char *const *f = (const char *const[]){"graphics-fxaa.txt ", "graphics-aa-method.txt ", "graphics-fxaa-quality.txt ",
-                                                     "graphics-smaa-quality.txt ", "graphics-sharpen.txt ", NULL}; *f; f++) assert(strstr(removedAll, *f));
+                                                     "graphics-smaa-quality.txt ", "graphics-sharpen.txt ", "graphics-lut.txt ", NULL}; *f; f++) assert(strstr(removedAll, *f));
     [settingsPanel selectPage:SETTINGS_PAGE_DISPLAY]; tick();
     /* The field of view (Breath of the Wild 1.9.0, the production calls of game_patches_botw.c; the stub itself:
        tests/test_botw_fov.c): 1x, as the game has it; each choice acts at once and is saved in graphics-fov.txt (x100). */
@@ -1792,6 +2126,28 @@ int main(int argc, const char **argv) { @autoreleasepool {
     press(18); fakeTriggersLocked = 0; fakeTriggersAvailable = 0; press(18);
     assert(!menu(@"DualSense bow trigger").enabled && [menu(@"DualSense bow trigger").titleOfSelectedItem isEqualToString:@"Not in this version"]);
     press(18); fakeTriggersAvailable = 1; fakeTriggers = 1; press(18); assert(settingsOpen && switched(@"DualSense bow trigger"));
+#endif
+
+    /* L2's dead zone: a menu, at once; a hand-written one joins it; greyed out while TOTK_L2_DEADZONE decides. */
+    shows(@"L2 (ZL) deadzone", @"10%"); pick(@"L2 (ZL) deadzone", @"20%"); assert(fakeL2 == 20);
+    pick(@"L2 (ZL) deadzone", @"Off"); assert(fakeL2 == 0);
+    press(18); fakeL2 = 12; press(18); shows(@"L2 (ZL) deadzone", @"12%");
+    press(18); fakeL2Locked = 1; press(18); assert(!menu(@"L2 (ZL) deadzone").enabled);
+    press(18); fakeL2Locked = 0; fakeL2 = 10; press(18); shows(@"L2 (ZL) deadzone", @"10%");
+
+    /* The DualSense haptics switch, likewise; without the feature (iPhone, iPad) the row says so. */
+    assert(switched(@"DualSense haptics")); flip(@"DualSense haptics", NO); assert(!fakeHaptics && !switched(@"DualSense haptics"));
+    flip(@"DualSense haptics", YES); assert(fakeHaptics);
+    press(18); fakeHapticsLocked = 1; fakeHaptics = 0; press(18);
+    assert(!menu(@"DualSense haptics").enabled && [menu(@"DualSense haptics").titleOfSelectedItem isEqualToString:@"Off"]);
+    press(18); fakeHapticsLocked = 0; fakeHapticsAvailable = 0; press(18); shows(@"DualSense haptics", @"Not in this version");
+    press(18); fakeHapticsAvailable = 1; fakeHaptics = 1; press(18); assert(settingsOpen && switched(@"DualSense haptics"));
+
+#if TOTK_V143
+    /* The rumble of Link's moves. */
+    assert(switched(@"Rumble for Link")); flip(@"Rumble for Link", NO); assert(!fakeMoves); flip(@"Rumble for Link", YES); assert(fakeMoves);
+    press(18); fakeMovesLocked = 1; fakeMoves = 0; press(18); assert(!menu(@"Rumble for Link").enabled);
+    press(18); fakeMovesLocked = 0; fakeMoves = 1; press(18); assert(settingsOpen && switched(@"Rumble for Link"));
 #endif
 
     /* Controller type: auto names the controller it sees. */
@@ -1932,7 +2288,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     /* Pages: Display, Input, User and Key bindings; the page shown last opens again. */
     press(18); assert(settingsOpen);
     [settingsPanel selectPage:SETTINGS_PAGE_DISPLAY];
-    assert(settingsPanel.rows.count == 9 && [settingsPanel.rows[0].title isEqualToString:@"Overlay"]);   /* resolution as three rows (render size, MetalFX, upscale to); edge smoothing, AO and anisotropy are on the effects page; the GPU keep-alive switch is on this one */
+    assert(settingsPanel.rows.count == 8 && [settingsPanel.rows[0].title isEqualToString:@"Overlay"]);   /* + 自适应窗口分辨率 (2026-12-08); edge smoothing, AO and anisotropy are on the effects page; the GPU keep-alive switch is on this one */
     /* Every page's bottom right: 访问主页 (user 2026-11-11, was the display page's star), after the rows for a controller;
        the version stays clear of it; a result shows for a moment where the version is. */
     NSButton *starButton = settingsPanel.homeButton;
@@ -1946,7 +2302,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     settingsPanel.versionLabel.stringValue = versionText; settingsPanel.versionLabel.frame = NSMakeRect(18, 9, 230, 16);
     [settingsPanel selectPage:SETTINGS_PAGE_INPUT];
     assert(!starButton.hidden && settingsPanel.controllerTargets.lastObject == starButton);   /* every page */
-    assert(settingsPanel.rows.count == 12 + TOTK_V143 && !settingsPanel.pages[SETTINGS_PAGE_INPUT].hidden && settingsPanel.pages[SETTINGS_PAGE_DISPLAY].hidden);   /* the screenshot folder is on the 截图分享 page */
+    assert(settingsPanel.rows.count == 15 + 2*TOTK_V143 && !settingsPanel.pages[SETTINGS_PAGE_INPUT].hidden && settingsPanel.pages[SETTINGS_PAGE_DISPLAY].hidden);   /* the screenshot folder is on the 截图分享 page */
     assert(settingsPanel.tabs.selectedSegment == SETTINGS_PAGE_INPUT);
     press(18); press(18); assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_INPUT);
 
@@ -2185,7 +2541,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
 
     /* Chinese. */
     setenv("TOTK_UI_LANG", "zh", 1); press(18); assert(settingsOpen);
-    stopped(@"分辨率", @"1080p"); assert(!switched(@"MetalFX")); stopped(@"放大到", @"窗口"); shows(@"手柄类型", @"自动（未接手柄）");
+    shows(@"分辨率", @"1080p"); shows(@"手柄类型", @"自动（未接手柄）");
 #ifdef TOTK_GAME_V143
     shows(@"抗锯齿方式",@"SMAA");shows(@"抗锯齿质量",@"High");
     pick(@"抗锯齿方式",@"FXAA");tick();shows(@"抗锯齿质量",@"原版");

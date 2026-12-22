@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 TOTK = Path(__file__).resolve().parents[1] / 'games/totk'
-MKW = Path(__file__).resolve().parents[1] / 'games/mkw'
+MKW = TOTK.with_name('mkw')
 
 
 @unittest.skipUnless(shutil.which('xcrun'), 'needs Apple command line tools')

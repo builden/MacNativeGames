@@ -1,81 +1,65 @@
-// Minimal app-bundle launcher for this Mac development build.
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <mach-o/dyld.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+/* The common MacNativeGames launcher owns the data folder, backups and
+   restarts. The signed app is read-only, including its local shader seed. */
+#include "app_launcher.h"
+#include "../runtime/game_version.h"
+#include "../third_party/d2r_gfx/gfx/nvn/dmsh_chain.h"
 
-static void make_dir(const char *path) {
-    if (!mkdir(path, 0755) || errno == EEXIST) return;
-    fprintf(stderr, "mkdir %s: %s\n", path, strerror(errno));
-    exit(1);
-}
+int main(int argc, char **argv) {
+    int check = launcher_check_asked(argc, argv, GAME_NAME);
+    if (check < 0) return 2;
+    struct launcher_bundle b;
+    if (launcher_find_bundle(&b)) return 1;
 
-static void join(char *out, size_t n, const char *base, const char *name) {
-    if (snprintf(out, n, "%s/%s", base, name) >= (int)n) {
-        fprintf(stderr, "path too long: %s/%s\n", base, name);
-        exit(1);
+    char runtime[PATH_MAX], modules[PATH_MAX], romfs[PATH_MAX], fonts[PATH_MAX], path[PATH_MAX];
+    launcher_join(runtime, b.game, "build/jamboree-native");
+    launcher_join(modules, b.game, "rewritten/local");
+    launcher_join(romfs, b.game, "romfs");
+    launcher_join(fonts, b.game, "fonts");
+    if (access(runtime, X_OK)) { perror(runtime); return 1; }
+    const char *required[] = {
+        "rewritten/local/main.patched.bin", "rewritten/local/sdk.patched.bin",
+        "rewritten/local/subsdk0.patched.bin", "rewritten/local/nro",
+        "romfs/romfs.bin", "romfs/runtime-index.bin", "fonts/0-standard.bfttf",
+        "build/shader-seed/seed-manifest.json", "build/shader-service/totk_xlate",
+        "build/spirv-cross/spirv-cross", NULL
+    };
+    for (int i = 0; required[i]; ++i) {
+        launcher_join(path, b.game, required[i]);
+        if (access(path, R_OK)) { perror(path); return 1; }
     }
-}
+    if (check) { puts(GAME_NAME " launcher and local resources present"); return 0; }
 
-int main(void) {
-    char exe[PATH_MAX], app[PATH_MAX], game[PATH_MAX], run[PATH_MAX], save[PATH_MAX], temp[PATH_MAX], log[PATH_MAX];
-    uint32_t n = sizeof exe;
-    if (_NSGetExecutablePath(exe, &n) || !realpath(exe, app)) {
-        fprintf(stderr, "cannot locate app executable\n");
-        return 1;
+    char folder[PATH_MAX], cache[PATH_MAX], slot[PATH_MAX];
+    struct launcher_data d;
+    if (launcher_data_folder(folder, &b, GAME_NAME, "JAMBOREE_DATA_DIR", NULL, GAME_FOLDER)) return 1;
+    launcher_data_files(&d, folder);
+    launcher_join(cache, d.data, "shader-cache");
+    mkdir(cache, 0755);
+    launcher_join(cache, d.data, "shader-cache/rt-" DMSH_CHAIN);
+    launcher_join(slot, d.data, "game-slot");
+    mkdir(cache, 0755);
+    mkdir(slot, 0755);
+    launcher_common_env(&d, cache, romfs, fonts, slot, GAME_NAME ".app");
+    launcher_set_locale();
+    setenv("TOTK_GPU_ALLOW_SUBMIT", "1", 1);
+    setenv("TOTK_GPU_WIDEN", "1", 1);
+    setenv("TOTK_GPU_BLOCKRT", "1", 1);
+    setenv("TOTK_GPU_MIDCLEAR", "1", 1);
+    setenv("TOTK_GPU_KEEPALIVE", "0", 0);
+    setenv("TOTK_CONTROLS", d.controls, 0);
+    launcher_join(path, d.data, "graphics.txt");
+    setenv("ODYSSEY_GFX_SETTINGS", path, 1);  /* shared picture filters */
+    launcher_join(path, d.data, "face-buttons.txt");
+    FILE *face = fopen(path, "r");
+    if (face) {
+        char mode[16];
+        if (fscanf(face, "%15s", mode) == 1 && (!strcmp(mode, "position") || !strcmp(mode, "label")))
+            setenv("TOTK_FACE_BUTTONS", mode, 0);
+        fclose(face);
     }
-    char *slash = strrchr(app, '/'); if (!slash) return 1;
-    *slash = 0;                                   // Contents/MacOS
-    slash = strrchr(app, '/'); if (!slash) return 1;
-    *slash = 0;                                   // Contents
-    join(game, sizeof game, app, "Resources/game");
-    // The save and log live in Application Support: a newly signed app cannot write arbitrary paths on the external game volume until macOS grants removable-volume access,
-    // and writing them inside Resources would invalidate the bundle signature.
-    const char *home = getenv("HOME");
-    if (!home) return 1;
-    join(run, sizeof run, home, "Library/Application Support/Super Mario Party Jamboree");
-    join(save, sizeof save, run, "save");
-    join(temp, sizeof temp, run, "temp");
-    join(log, sizeof log, run, "last-launch.log");
-
-    make_dir(run); make_dir(save); make_dir(temp);
-    int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-
-    setenv("DM_ROOT", game, 1);
-    char romfs[PATH_MAX], msl[PATH_MAX], shmap[PATH_MAX], font[PATH_MAX];
-    join(romfs, sizeof romfs, game, "RomFS");
-    join(msl, sizeof msl, game, "shader-cache");
-    join(shmap, sizeof shmap, game, "profile/shader_map.tsv");
-    join(font, sizeof font, game, "font");
-    setenv("DM_ROMFS", romfs, 1);
-    setenv("DM_SAVE", save, 1);
-    setenv("DM_TEMP", temp, 1);
-    setenv("DM_MSL_DIR", msl, 1);
-    setenv("DM_NVN_SHMAP", shmap, 1);
-    setenv("DM_FONT_DIR", font, 1);
-    setenv("DM_METAL_RUNTIME", "1", 1);
-    char language_path[PATH_MAX], language[64] = "en-US";
-    join(language_path, sizeof language_path, game, "language.txt");
-    FILE *settings = fopen(language_path, "r");
-    if (settings) {
-        if (fgets(language, sizeof language, settings)) language[strcspn(language, "\n\r")] = 0;
-        fclose(settings);
-    }
-    setenv("DM_LANG", language, 1);
-    setenv("DM_WINDOW", "1", 1);
-    setenv("DM_AUDIO", "1", 1);
-
-    char host[PATH_MAX], patched[PATH_MAX];
-    join(host, sizeof host, game, "dmhost");
-    join(patched, sizeof patched, game, "patched");
-    if (chdir(run)) { perror("chdir"); return 1; }
-    execl(host, host, patched, (char *)NULL);
-    perror("launch dmhost");
-    return 1;
+    launcher_join(path, d.data, "shader-list-contribution.txt");
+    setenv("TOTK_SHADER_CONTRIB", path, 0);
+    struct launcher_play play = {.name = GAME_NAME, .data = &d, .runtime = runtime,
+                                 .argv0 = "jamboree-native", .modules = modules, .stamp_with_pid = 1};
+    return launcher_play(&play);
 }

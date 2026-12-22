@@ -1,8 +1,12 @@
+#if defined(GAME_OOT) && TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+#include "switch2_pro.h"
+#endif
 /* Ocarina of Time's part of the settings panel (shared/runtime/settings_panel.h reads it, SETTINGS_GAME_PART 1 and 2).
    Its rows are those of the Tears of the Kingdom runtime it was made from, as they were then (no GPU keep-alive switch,
    edge smoothing a plain switch), with the branches of the other games left out; and its own (the GAME_OOT blocks): the
    display page's resolution is the canvas and the 3D picture together (graphics-canvas.txt, 720p native by default), its
-   upscaler, the end-of-frame network at a native resolution and the game's quality profile, all in force at once; with
+   switch that follows the window and the game's quality profile, all in force at once (the upscaler is always MetalFX and
+   the end-of-frame network at a native resolution always skipped: not settings); with
    no frame mode saved it starts locked at 30. The Effects page has edge smoothing and anisotropic filtering; the rows
    only Tears of the Kingdom 1.4.3 and Breath of the Wild 1.9.0 have show "Not in this version". The GAME_OOT blocks are
    the Mac's (!TARGET_OS_IPHONE; the phone has no panel, ios/Sources/settings_map.h offers the resolution there). */
@@ -14,13 +18,18 @@
 #define SETTINGS_HAS_SHOTS 1
 #define SETTINGS_HAS_VR 1
 #if !TARGET_OS_IPHONE
-#define SETTINGS_HAS_OCARINA 1   /* the 陶笛 page: the songs played into the game's microphone (user 2026-11-20) */
+#define SETTINGS_HAS_OCARINA 1   /* the 陶笛 page: microphone songs and DualSense touchpad */
+#include "oot_touchpad.h"
+#define SETTINGS_HAS_MODELS 1    /* the 模型选择 page: be a character of OoT Character Select, swapped at once (2026-12-04) */
+#define SETTINGS_HAS_TRAVEL 1    /* the 瞬移 page: warp to any of 214 spots, the game's own warp (2026-12-08, warp_page.h, oot_warp.h) */
 #endif
 #include "totk_fps_limit.h"   /* totk_fps_limits: the frame lock choices */
 #include "aspect_math.h"     /* aspect_near, ASPECT_GAME */
 #include "../zeldaVR/runtime/vr_camera.h"   /* runtime_camera_distance_*: 1.4.3's camera hook, a default elsewhere */
+#include "input_prompts.h"
 #include "feedback_settings.h"   /* feedback_word: ssao.txt */
 #include "users.h"           /* the local users (runtime/account.c): the User page */
+#include "phone_settings_rows.h"   /* the phone controller on the input page */
 
 void dm_gfx_set_flag(const char *name, int value);
 void dm_gfx_ssao_start(int pct); int dm_gfx_ssao_locked(void); int dm_gfx_ssao_live(void); void dm_gfx_ssao_set(int pct);   /* totk_ssao.h */
@@ -74,6 +83,51 @@ static NSTimer *settingsRestoreTimer;
    used to open at 1920x1080 and take the choice's size 1.5 s later, larger first and then smaller once 720p became the
    default (user 2026-11-10: "窗口 为什么 先变大 后变小？"). */
 static int settings_oot_canvas_saved(void){int v;return settings_read_int("graphics-canvas.txt",&v)&&((v>=0&&v<=7)||v==8)?v==8?0:v:1;}   /* 6 and 7: 4K from 2K and native 4K, since 2026-11-18 */
+/* 自适应窗口分辨率 (user 2026-12-08: "自适应在哪？"; Tears of the Kingdom's switch, d352cfe6): on, the picture takes the window's
+   shape and size. The aspect ratio is the window's (0.5..8; the 16:9 canvas with the 3D at that ratio, widened over the window
+   as the Aspect ratio row does), so there are no bars; the canvas is the 16:9 size that covers the window's pixels both
+   ways, at most 3840x2160, the 3D at that size, no MetalFX (runtime_oot_window_canvas). Resolution and Aspect ratio are
+   greyed. A resize applies once the window has stayed put for half a second (each new canvas lays the display out again).
+   Off: the Resolution row's pick and the saved aspect ratio again. graphics-window-res.txt keeps on / off. */
+int runtime_oot_window_canvas(unsigned w,unsigned h);int runtime_oot_window_canvas_max(unsigned *w,unsigned *h);
+static int settingsWindowRes,settingsPendingWindowRes;static unsigned settingsWindowResGen;
+static CGSize settings_window_px(void){
+ if(metalLayer&&metalLayer.drawableSize.width>0)return metalLayer.drawableSize;
+ NSView *v=window.contentView;CGFloat s=window.backingScaleFactor>0?window.backingScaleFactor:1;
+ return v?CGSizeMake(round(v.bounds.size.width*s),round(v.bounds.size.height*s)):CGSizeZero;
+}
+static int settings_window_res_fit(double pw,double ph,unsigned *w,unsigned *h){
+ unsigned mw=0,mh=0;if(!runtime_oot_window_canvas_max(&mw,&mh)||!(pw>=1)||!(ph>=1))return 0;
+ double fh=fmin(fmax(ph,pw*9.0/16),fmin((double)mh,mw*9.0/16));
+ unsigned u=(unsigned)floor(fh/18+1e-3);if(u<20)return 0;
+ *w=u*32;*h=u*18;return 1;
+}
+static int settings_window_res_apply(void){   /* 1 when applied (the window and the game's aspect cell are there) */
+ if(!settingsWindowRes||!window||!(runtime_aspect_ratio()>0))return 0;
+ CGSize px=settings_window_px();unsigned w,h;
+ if(!settings_window_res_fit(px.width,px.height,&w,&h))return 0;
+ float r=(float)fmin(8,fmax(0.5,px.width/px.height));
+ if(fabsf(runtime_aspect_ratio()-r)>1e-3f)runtime_aspect_set_ratio(r);
+ if(!runtime_oot_window_canvas(w,h))return 0;
+ fprintf(stderr,"[oot] settings: 自适应窗口分辨率, canvas %ux%u, aspect %.4f for the window %.0fx%.0f\n",w,h,r,px.width,px.height);
+ return 1;
+}
+static void settings_window_res_view(void){   /* frontend.m front_sync_drawable: the window's pixels changed */
+ if(!settingsWindowRes)return;
+ unsigned g=++settingsWindowResGen;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(g==settingsWindowResGen)settings_window_res_apply();});
+}
+static void settings_window_res_set(int on){
+ settingsWindowRes=on!=0;settingsPendingWindowRes=0;
+ runtime_setting_save("graphics-window-res.txt",settingsWindowRes?"on":"off","window resolution");
+ if(settingsWindowRes){settings_window_res_apply();return;}
+ char word[32];float ratio=16.0f/9;   /* the saved aspect ratio, else the game's own */
+ if(runtime_setting_word("graphics-aspect.txt",word,sizeof word)){char *end;float r=strtof(word,&end);if(end!=word&&isfinite(r)&&r>=0.5f&&r<=8)ratio=r;}
+ runtime_aspect_set_ratio(ratio);
+ runtime_oot_canvas_set(settingsOotCanvas,1);settings_oot_window_sync();   /* the Resolution row's pick */
+}
+#else
+static void settings_window_res_view(void){}
 #endif
 static void settings_save_frame(void) {
  char word[32];int fps=nvn_fps_lock(),mfx=mfx_requested();
@@ -110,11 +164,12 @@ static void settings_restore_begin(void) {
  else if(!getenv("TOTK_MFX"))nvn_fps_lock_set(30);   /* no frame mode saved: locked at 30 (user 2026-11-10: "游戏 默认 锁30 启动"); the panel's "off" is saved as a choice and stays off */
 #endif
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
- {extern void netbp_set_flag(int);if(!getenv("OOT_NET_BYPASS")&&settings_read_int("graphics-net-bypass.txt",&v)&&(v==0||v==1))netbp_set_flag(v);}
+ runtime_oot_touchpad_set(!settings_read_int("ocarina-touchpad.txt",&v)||v!=0);
  {extern void runtime_operation_mode_choose(int,int);if(!getenv("TOTK_OPERATION_MODE")&&!(settings_read_int("graphics-profile.txt",&v)&&v==0))runtime_operation_mode_choose(0,0);}   /* no choice saved: the handheld quality profile (user 2026-11-10, after comparing in the panel) */   /* the handheld quality profile, before the guest starts */
- {extern void netbp_copy_set_flag(int);if(!getenv("OOT_NET_COPY")&&settings_read_int("graphics-net-copy.txt",&v)&&(v==0||v==1))netbp_copy_set_flag(v);}
  {int c=settings_oot_canvas_saved();   /* no choice saved: 1, 720p native (user 2026-11-10: "默认 用 掌机， 跳过 收尾网络 720原生"; it was 2, 1080p from 720p, since 2026-11-09); 9: no longer listed */
- settingsOotCanvas=c;runtime_oot_canvas_set(c,0);dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{settings_oot_window_sync();});}
+ settingsOotCanvas=c;
+ if(runtime_setting_word("graphics-window-res.txt",word,sizeof word)&&!strncmp(word,"on",2)){settingsWindowRes=1;settingsPendingWindowRes=1;}   /* the window decides (settings_restore_ready) */
+ else{runtime_oot_canvas_set(c,0);dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{settings_oot_window_sync();});}}
 #endif
  if(!getenv("TOTK_TAA")&&settings_read_int("graphics-taa.txt",&v)&&(v==0||v==1))taa_set(v);
  settings_ssao_restore();
@@ -127,6 +182,9 @@ static void settings_restore_begin(void) {
   char *end;float ratio=strtof(word,&end);while(*end==' '||*end=='\n'||*end=='\r'||*end=='\t')end++;
   if(end!=word&&!*end&&isfinite(ratio)&&ratio>=0.5f&&ratio<=8)settingsPendingAspect=ratio;
  }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+ if(settingsWindowRes)settingsPendingAspect=0;   /* 自适应窗口分辨率: the window's shape, not the saved ratio */
+#endif
 }
 static void settings_restore_ready(void) {
  if(settingsPendingAspect>0&&runtime_aspect_ratio()>0){
@@ -138,11 +196,20 @@ static void settings_restore_ready(void) {
   int mode=settingsPendingOutput;settingsPendingOutput=-1;
   if((outputModes&(1<<mode))&&runtime_output_mode_set(mode))settings_window_for(mode);
  }
- if(settingsPendingOutput<0&&settingsPendingAspect<=0){[settingsRestoreTimer invalidate];settingsRestoreTimer=nil;}
+ int pendingWindow=0;
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+ if(settingsPendingWindowRes&&settings_window_res_apply())settingsPendingWindowRes=0;
+ pendingWindow=settingsPendingWindowRes;
+#endif
+ if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!pendingWindow){[settingsRestoreTimer invalidate];settingsRestoreTimer=nil;}
 }
 static void settings_restore_start(void) {
  settings_restore_begin();
- if(settingsPendingOutput<0&&settingsPendingAspect<=0)return;
+ int pendingWindow=0;
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+ pendingWindow=settingsPendingWindowRes;
+#endif
+ if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!pendingWindow)return;
  settingsRestoreTimer=[NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t){(void)t;settings_restore_ready();}];
  [NSRunLoop.mainRunLoop addTimer:settingsRestoreTimer forMode:NSRunLoopCommonModes];
 }
@@ -496,36 +563,115 @@ static TOTKSettingRow *settings_botw_fov_row(void);      /* below: Breath of the
    stop at the question. The game's own "Ocarina Mic Input" option is the other half. */
 static int settings_oot_mic_on(void){int v;return settings_read_int("microphone.txt",&v)&&v==1;}
 #include "audio_input.h"
-/* The 陶笛 page (user 2026-11-20: "这几首歌放在 设置里 我点击 就播放 新开 tab 叫做 陶笛"): the songs of the first part of
-   the game, played into the game's microphone at the ocarina's own pitches (A D4, C-down F4, C-right A4, C-left B4, C-up
-   D5), 0.45 s a note, while the game listens (the ocarina out, its Ocarina Mic Input on, the microphone switch on at the
-   start); the first row says which of those is missing. */
-typedef struct { const char *zh, *en, *keys; double hz[6]; } OotSong;
-static const OotSong oot_songs[] = {
- {"塞尔达摇篮曲","Zelda's Lullaby","← ↑ → ← ↑ →",{493.88,587.33,440.0,493.88,587.33,440.0}},
- {"艾波娜之歌","Epona's Song","↑ ← → ↑ ← →",{587.33,493.88,440.0,587.33,493.88,440.0}},
- {"萨里亚之歌","Saria's Song","↓ → ← ↓ → ←",{349.23,440.0,493.88,349.23,440.0,493.88}},
- {"太阳之歌","Sun's Song","→ ↓ ↑ → ↓ ↑",{440.0,349.23,587.33,440.0,349.23,587.33}},
- {"时之歌","Song of Time","→ A ↓ → A ↓",{440.0,293.66,349.23,440.0,293.66,349.23}},
- {"暴风雨之歌","Song of Storms","A ↓ ↑ A ↓ ↑",{293.66,349.23,587.33,293.66,349.23,587.33}},
-};
+#include "oot_touchpad_guide.h"
 static TOTKSettingRow *settings_oot_mic_row(void);   /* below */
+
+@interface OotTouchpadRow : TOTKSettingRow
+@end
+@implementation OotTouchpadRow
+-(void)refresh{[(OotTouchpadMap *)self.control showTouch:runtime_oot_touchpad_preview()];}
+@end
+static void settings_ocarina_tick(NSArray<TOTKSettingRow *> *rows){
+ /* A released finger (zone 0) still has a pad. Rebuild only on a connection
+    change, so the page height and controller navigation follow the visible rows. */
+ RuntimeOotTouchpadPreview touch=runtime_oot_touchpad_preview();
+ OotTouchpadMap *map=nil;
+ for(TOTKSettingRow *r in rows)if([r isKindOfClass:OotTouchpadRow.class]){map=(OotTouchpadMap *)r.control;break;}
+ if((map!=nil)!=(touch.zone>=0)){settings_rebuild();return;}
+ [map showTouch:touch];
+}
+
+/* Use the space between the short song names and Play for the fingerings. */
+@interface OotSongRow : TOTKSettingRow
+@property(nonatomic) const OotSong *song;
+@end
+@implementation OotSongRow
+-(void)refresh{
+ if(!self.textLabel||self.textLabel.hidden)return;
+ self.textLabel.hidden=YES;
+ NSView *band=self.control.superview;
+ NSRect frame=NSMakeRect(142,0,NSMinX(self.control.frame)-150,NSHeight(band.bounds));
+ OotFingeringView *guide=[[OotFingeringView alloc] initWithFrame:frame];
+ guide.song=self.song;guide.toolTip=self.textLabel.stringValue;
+ [guide setAccessibilityElement:YES];guide.accessibilityRole=NSAccessibilityStaticTextRole;guide.accessibilityLabel=guide.toolTip;
+ [band addSubview:guide];
+}
+@end
+
 static void settings_oot_ocarina_rows(NSMutableArray<TOTKSettingRow *> *rows) {
  [rows addObject:settings_oot_mic_row()];   /* the microphone switch heads the page (user 2026-11-20: "放在 陶笛tab里") */
+ BOOL touchpad=runtime_oot_touchpad_preview().zone>=0;
+ if(touchpad){
+  [rows addObject:settings_row(settings_text("DualSense 触控板吹陶笛（无需麦克风）","DualSense touchpad ocarina (no mic needed)"),nil,nil,
+   ^int{return runtime_oot_touchpad_enabled();},
+   ^(int v){runtime_oot_touchpad_set(v);settings_save_int("ocarina-touchpad.txt",v,"touchpad ocarina");})];
+  OotTouchpadRow *map=[OotTouchpadRow new];map.extraRows=3;
+  map.control=[[OotTouchpadMap alloc] initWithFrame:NSZeroRect];
+  [rows addObject:map];
+ }
  TOTKSettingRow *state=[TOTKSettingRow new];state.title=@"";state.fullWidthText=YES;
  state.text=^NSString *{
-  if(!dm_audio_input_available())return settings_text("麦克风没开：打开上面的“麦克风吹陶笛”，再重开游戏","The microphone is off: turn on the switch above, then start the game again");
+  if(!dm_audio_input_available())return touchpad
+   ?settings_text("跟着颜色轻触，每组三个音吹两遍。自动播放需开启麦克风并重启游戏。","Play each group twice. For autoplay, enable the microphone and restart.")
+   :settings_text("麦克风没开：打开上面的“麦克风吹陶笛”，再重开游戏","The microphone is off: turn on the switch above, then start the game again");
   if(dm_audio_input_playing())return settings_text("正在播放…","Playing…");
   if(!dm_audio_input_listening())return settings_text("游戏没在听：拿出陶笛（游戏选项里也要开 Ocarina Mic Input）","The game is not listening: take out the ocarina (with the game's Ocarina Mic Input on)");
   return settings_text("游戏在听：点“播放”把曲子吹给它","The game is listening: press Play");};
  [rows addObject:state];
  for(NSUInteger i=0;i<sizeof oot_songs/sizeof *oot_songs;i++){
   const OotSong *song=&oot_songs[i];
-  TOTKSettingRow *r=[TOTKSettingRow new];r.title=@(TOTK_UI(song->zh,song->en));
-  r.text=^NSString *{return @(song->keys);};r.buttonTitle=settings_text("播放","Play");
-  r.buttonAction=^{dm_audio_input_play_notes(song->hz,6,0.45,0.1);settings_refresh_all();};
+  TOTKSettingRow *r;
+  if(touchpad){OotSongRow *row=[OotSongRow new];row.song=song;r=row;}
+  else r=[TOTKSettingRow new];
+  r.title=@(TOTK_UI(song->zh,song->en));
+  NSString *guide=touchpad?oot_fingering(song):oot_score(song);
+  r.text=^NSString *{return guide;};r.buttonTitle=settings_text("播放","Play");
+  r.buttonAction=^{
+   double hz[6];for(int j=0;j<6;j++)hz[j]=oot_notes[song->phrase[j%3]].hz;
+   dm_audio_input_play_notes(hz,6,0.45,0.1);settings_refresh_all();
+  };
   [rows addObject:r];
  }
+}
+/* The 模型选择 page (user 2026-12-04: "放在 设置里 新tab 叫 模型选择 点击选中 实时换"): the characters of the community mod OoT
+   Character Select (its code and data on the Launcher's Mods page), by the names its own menu shows: model-names.json in
+   the mods folder, which the Mods page's Apply writes from the mod's message file and picker graph
+   (games/oot/scripts/model_names.py): each slot's name and the number the mod's picker stores for it, which is not
+   the slot (number 1 is hidden; 2026-12-04, storing the slot asked for a model no file has and the swap stayed black).
+   Picking one closes the panel and swaps the field Link at once, through the mod's own swap (oot_model_select.h). */
+#include "oot_model_select.h"
+static void settings_show(int open);   /* settings_panel.h: the panel closes before the game gets the − menu */
+/* names[i] and the number its slot stores, numbers[i]; both empty unless the list holds as many numbers as names */
+#include "character_install.h"   /* 一键安装 on the 模型选择 page */
+#include "warp_page.h"   /* the 瞬移 page */
+static void settings_oot_model_list(NSArray<NSString *> **names, NSArray<NSNumber *> **numbers) {
+ *names=@[];*numbers=@[];
+ const char *mods=getenv("TOTK_ROMFS_MODS");
+ if(!mods||!*mods)return;
+ NSData *data=[NSData dataWithContentsOfFile:[@(mods) stringByAppendingPathComponent:@"model-names.json"]];
+ NSDictionary *json=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
+ NSArray *n=[json isKindOfClass:NSDictionary.class]?json[@"names"]:nil, *v=[json isKindOfClass:NSDictionary.class]?json[@"numbers"]:nil;
+ if(![n isKindOfClass:NSArray.class]||![v isKindOfClass:NSArray.class]||n.count!=v.count)return;
+ for(NSUInteger i=0;i<n.count;i++)if(![n[i] isKindOfClass:NSString.class]||![v[i] isKindOfClass:NSNumber.class])return;
+ *names=n;*numbers=v;
+}
+static void settings_oot_model_rows(NSMutableArray<TOTKSettingRow *> *rows) {
+ NSArray<NSString *> *names;NSArray<NSNumber *> *numbers;settings_oot_model_list(&names,&numbers);
+ TOTKSettingRow *state=[TOTKSettingRow new];state.title=@"";state.fullWidthText=YES;
+ state.text=^NSString *{
+  const int now=oot_model_current();
+  if(now<0)return settings_oot_charsel_line();   /* character_install.h: what the install row's button does, or how it goes */
+  if(!names.count)return settings_text("没找到角色名单：到 Launcher 的“模组”页再“应用模组”一次（名单和编号读不出来时不给名单，免得选错）",
+                                      "No character list: apply the mods again on the Launcher's Mods page (no list when its names and numbers cannot be read)");
+  const NSUInteger slot=[numbers indexOfObject:@(now)];
+  NSString *who=slot!=NSNotFound?names[slot]:[NSString stringWithFormat:@"#%d",now];
+  return [NSString stringWithFormat:settings_text("现在是：%@（选一个角色，关掉设置后马上换上）","Now: %@ (pick a character: you become it as the panel closes)"),who];};
+ [rows addObject:state];
+ if(oot_model_current()<0){[rows addObject:settings_oot_charsel_row()];return;}   /* character_install.h */
+ if(!names.count)return;
+ [rows addObject:settings_row(settings_text("角色","Character"),names,numbers,
+  ^int{const int now=oot_model_current();return now<0?0:now;},
+  ^(int v){if(oot_model_pick(v)==0)settings_show(0);else settings_refresh_all();})];
 }
 static TOTKSettingRow *settings_oot_mic_row(void) {
  return settings_row(settings_text("麦克风吹陶笛（下次启动生效；游戏里也要开 Ocarina Mic Input）","Play the ocarina into the microphone (from the next start; also turn on the game's Ocarina Mic Input)"),nil,nil,
@@ -536,22 +682,14 @@ static TOTKSettingRow *settings_oot_mic_row(void) {
 }
 #endif
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
-/* The upscaler at the end of the frame: the game's own network or MetalFX (oot_net_bypass.inc). Takes effect on the next frame. */
-extern int netbp_flag(void); extern void netbp_set_flag(int);
-static TOTKSettingRow *settings_oot_upscaler_row(void) {
- return settings_row(settings_text("放大方式","Upscaler"),@[settings_text("游戏自带","Game's own"),@"MetalFX"],@[@0,@1],
-  ^int{return netbp_flag();},^(int v){netbp_set_flag(v);settings_save_int("graphics-net-bypass.txt",v,"upscaler");});
-}
+/* The upscaler at the end of the frame is always MetalFX on the Mac (oot_net_bypass.inc: in place of the game's own network).
+   Not a setting any more (user 2026-12-08: "默认 metalfx， 去掉这行 不能调整了"); graphics-net-bypass.txt is no longer read.
+   OOT_NET_BYPASS=0 and "flag net_bypass 0" keep the game's network for a test. */
 #endif
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
-/* At a native resolution the game's end-of-frame network still runs, 1:1 (about 2 ms a frame with its two preparing
-   dispatches); "skip" copies the picture to the canvas instead (oot_net_bypass.inc, net_copy). Takes effect on the next
-   frame. Measured 2026-11-10 at native 1080p: 44 -> 48 fps. The user compares the two pictures here. */
-extern int netbp_copy_flag(void); extern void netbp_copy_set_flag(int);
-static TOTKSettingRow *settings_oot_net_copy_row(void) {
- return settings_row(settings_text("原生分辨率时的收尾网络","End-of-frame network at native resolution"),@[settings_text("运行（游戏原样）","Runs (as the game does)"),settings_text("跳过（更快，默认）","Skipped (faster, default)")],@[@0,@1],
-  ^int{return netbp_copy_flag();},^(int v){netbp_copy_set_flag(v);settings_save_int("graphics-net-copy.txt",v,"network at native resolution");});
-}
+/* The end-of-frame network at a native resolution is always skipped on the Mac (oot_net_bypass.inc, net_copy: the picture is
+   copied to the canvas; measured 2026-11-10 at native 1080p: 44 -> 48 fps). Not a setting any more (user 2026-12-08: "跳过是默认
+   这里去掉 不能修改"); graphics-net-copy.txt is no longer read. OOT_NET_COPY=0 and "flag net_copy 0" keep the network for a test. */
 /* The game's own quality profile: told it is docked or handheld (runtime/services.c). Handheld draws less vegetation
    (grass 500 threadgroups a draw against 1,231 docked); measured 2026-11-10 at native 1080p, switched in one game (n90i):
    44 -> 52 fps. In force at once (the game gets the "operation mode changed" notification a Switch sends when it is taken
@@ -654,7 +792,9 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  NSString *resolution=settings_text("分辨率","Resolution");
 #if   defined(GAME_OOT) && !TARGET_OS_IPHONE
  (void)resolution;   /* every resolution setting of this game is on this page (user 2026-11-09) */
- [rows addObject:settings_oot_output_row()];[rows addObject:settings_oot_upscaler_row()];[rows addObject:settings_oot_net_copy_row()];[rows addObject:settings_oot_profile_row()];
+ {TOTKSettingRow *pick=settings_oot_output_row();pick.enabled=^BOOL{return !settingsWindowRes;};[rows addObject:pick];}   /* 自适应窗口分辨率 on: the window decides */
+ [rows addObject:settings_row(settings_text("自适应窗口分辨率","Resolution follows the window"),nil,nil,^int{return settingsWindowRes;},^(int v){settings_window_res_set(v);})];
+ [rows addObject:settings_oot_profile_row()];
 #else
  if(res.count<2)[rows addObject:settings_fixed(resolution,@"1080p")];
  else [rows addObject:settings_row(resolution,res,resModes,
@@ -673,24 +813,48 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
     float now=runtime_aspect_ratio();for(NSUInteger i=0;i<ratios.count;i++)if(aspect_near(now,ratios[i].doubleValue))return (int)i;return -1;},
    ^(int v){float r=ratios[(NSUInteger)v].floatValue;settingsPendingAspect=0;if(runtime_aspect_set_ratio(r)){
     runtime_front_resize_aspect(r);char word[32];snprintf(word,sizeof word,"%.8g",r);runtime_setting_save("graphics-aspect.txt",word,"aspect ratio");
-   }})];}
+   }})];
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+  rows.lastObject.enabled=^BOOL{return !settingsWindowRes;};   /* 自适应窗口分辨率 on: the window's shape */
+#endif
+  }
  NSUInteger display=rows.count;
+ settings_phone_rows(rows);   /* first on the input page: phone_settings_rows.h */
  /* Input */
  TOTKSettingRow *pad=settings_row(settings_text("手柄类型","Controller type"),@[settings_pad_auto_text(),@"Xbox",@"PlayStation",@"Switch"],
   @[@(GAMEPAD_TYPE_AUTO),@(GAMEPAD_TYPE_XBOX),@(GAMEPAD_TYPE_PLAYSTATION),@(GAMEPAD_TYPE_SWITCH)],
   ^int{return runtime_gamepad_type(NULL);},^(int v){runtime_gamepad_type_set(v);});
  pad.firstTitle=^NSString *{return settings_pad_auto_text();};[rows addObject:pad];
+ [rows addObject:settings_row(settings_text("按键提示图标","Button prompts"),
+  @[settings_text("自动","Auto"),@"Xbox",@"PlayStation",@"Switch",settings_text("关闭（游戏原图标）","Off (the game's icons)")],
+  @[@(PROMPT_AUTO),@(PROMPT_XBOX),@(PROMPT_PLAYSTATION),@(PROMPT_SWITCH),@(PROMPT_STYLE_OFF)],
+  ^int{return runtime_prompt_style();},^(int v){runtime_prompt_style_set(v);})];
+#if defined(GAME_OOT) && TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+ NSString *sw2=settings_text("Switch 2 Pro \u624b\u67c4\uff08\u91cd\u542f\u751f\u6548\uff09","Switch 2 Pro Controller (next launch)");
+ if(getenv("DM_SW2"))[rows addObject:settings_fixed(sw2,settings_on_off(switch2_pro_enabled()))];
+ else [rows addObject:settings_row(sw2,nil,nil,^int{return switch2_pro_enabled();},
+    ^(int v){settings_save_int("switch2-pro.txt",!!v,"Switch 2 Pro Controller");})];
+ if(switch2_pro_connected()){
+  unsigned iv=switch2_pro_interval_ms();
+  [rows addObject:settings_fixed(@"Switch 2 Pro",iv?[NSString stringWithFormat:@"%u ms / %.1f Hz",iv,1000.0/iv]:settings_text("\u5df2\u8fde\u63a5","Connected"))];
+ }
+#endif
  [rows addObject:settings_row(settings_text("后台手柄输入","Controller input in background"),nil,nil,
   ^int{return runtime_gamepad_background_enabled();},^(int v){runtime_gamepad_background_set(v);})];
  NSString *bow=settings_text("DualSense 拉弓扳机（R2）","DualSense bow trigger (R2)");
  if(!runtime_triggers_available())[rows addObject:settings_fixed(bow,settings_text("这个版本没有","Not in this version"))];
  else if(runtime_triggers_locked())[rows addObject:settings_fixed(bow,settings_on_off(runtime_triggers_choice()))];
  else [rows addObject:settings_row(bow,nil,nil,^int{return runtime_triggers_choice();},^(int v){runtime_triggers_choose(v);})];
+ [rows addObject:settings_l2_row()];
  [rows addObject:settings_row(settings_text("鼠标操作（视角、按键）","Mouse (camera, buttons)"),nil,nil,
   ^int{return runtime_mouse_enabled();},^(int v){runtime_mouse_set(v);})];
  [rows addObject:settings_sensitivity_row()];
  [rows addObject:settings_feedback_row(0)];
  [rows addObject:settings_gain_row()];
+ NSString *grips=settings_text("DualSense 触觉反馈","DualSense haptics");
+ if(!runtime_haptics_available())[rows addObject:settings_fixed(grips,settings_text("这个版本没有","Not in this version"))];
+ else if(runtime_haptics_locked())[rows addObject:settings_fixed(grips,settings_on_off(runtime_haptics_choice()))];
+ else [rows addObject:settings_row(grips,nil,nil,^int{return runtime_haptics_choice();},^(int v){runtime_haptics_choose(v);})];
  [rows addObject:settings_feedback_row(1)];
  NSUInteger input=rows.count;
  /* User (runtime/users.h, docs/users.md): the user this run opened with, and the one the next launch gets — the save
@@ -717,6 +881,10 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  [rows addObject:settings_aniso_row()];
  [rows addObjectsFromArray:settings_effect_rows()];
  for(NSUInteger i=0;i<rows.count;i++)rows[i].page=i<display?SETTINGS_PAGE_DISPLAY:i<input?SETTINGS_PAGE_INPUT:i<users?SETTINGS_PAGE_USERS:SETTINGS_PAGE_EFFECTS;
+#if SETTINGS_HAS_MODELS
+ {NSUInteger models=rows.count;settings_oot_model_rows(rows);for(NSUInteger i=models;i<rows.count;i++)rows[i].page=SETTINGS_PAGE_MODELS;}
+ {NSUInteger travel=rows.count;settings_warp_rows(rows);for(NSUInteger i=travel;i<rows.count;i++)rows[i].page=SETTINGS_PAGE_TRAVEL;}
+#endif
 #if SETTINGS_HAS_OCARINA
  {NSUInteger ocarina=rows.count;settings_oot_ocarina_rows(rows);for(NSUInteger i=ocarina;i<rows.count;i++)rows[i].page=SETTINGS_PAGE_OCARINA;}
 #endif

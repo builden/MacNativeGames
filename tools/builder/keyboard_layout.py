@@ -42,8 +42,8 @@ TITLES = {
 # A game whose buttons' uses are not confirmed yet names them by the button alone (Ocarina of Time, 2026-11-13; the uses
 # in TITLES are Zelda TotK / BotW's).
 PLAIN = {'a': 'A', 'b': 'B', 'x': 'X', 'y': 'Y', 'plus': 'Plus', 'minus': 'Minus'}
-PLAIN_GAMES = ('oot', 'eow', 'xc3')   # Echoes of Wisdom (2026-11-17): its uses are not all confirmed either (games/eow/README.md);
-# nor are Xenoblade Chronicles 3's (2026-12-01)
+PLAIN_GAMES = ('oot', 'fefw', 'eow', 'xc3', 'mk8dx')   # Echoes of Wisdom (2026-11-17): its uses are not all confirmed either (games/eow/README.md);
+# nor are Xenoblade Chronicles 3's (2026-12-01) or Fortune's Weave's
 
 
 def titles(game):
@@ -117,6 +117,10 @@ DEFAULTS = {
         'screenshot': (),
     },
 }
+
+# Luigi's Mansion 3 (PR #2353): its keyboard_map.h keymap_default is Echoes of Wisdom's, byte for byte
+# (tests/test_launcher_lm3.py compares the two)
+DEFAULTS['lm3'] = DEFAULTS['eow']
 
 
 def defaults_for(game):

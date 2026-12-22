@@ -3,6 +3,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tests'))
+from game_build import game_define  # noqa: E402  the game's own macros, as its Makefile passes (unification)
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = r'''
@@ -14,6 +17,7 @@ int runtime_core_away(void){return 0;}
 void runtime_core_back(int *away){(void)away;}
 void hle_bind_system_event(void *event,int autoclear){(void)event;(void)autoclear;}
 void runtime_pseudo_device_id(uint8_t *out){(void)out;}
+void *runtime_symbol(const char *name){(void)name;return NULL;}
 static unsigned drain_exit(void){
  unsigned char (*pop)(uint32_t *)=runtime_applet_override("_ZN2nn2oe25TryPopNotificationMessageEPj");
  uint32_t message;unsigned exits=0;
@@ -51,7 +55,7 @@ class ExitHostTest(unittest.TestCase):
             source = Path(tmp) / 'probe.c'
             binary = Path(tmp) / 'probe'
             source.write_text(HARNESS)
-            subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+            subprocess.run(['xcrun', 'clang', *game_define('xcx'), '-std=c11', '-Wall', '-Wextra', '-Werror',
                             '-I', str(ROOT / 'runtime'), str(source),
                             str(ROOT / 'runtime/exit_host.c'), str(ROOT / 'runtime/applet_host.c'), '-o', str(binary)], check=True)
             self.assertEqual(subprocess.run([str(binary)]).returncode, 0)

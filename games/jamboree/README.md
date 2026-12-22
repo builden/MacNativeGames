@@ -1,119 +1,143 @@
-# Super Mario Party Jamboree — experimental native macOS target
+# Super Mario Party Jamboree 2.3.0 on Apple silicon
 
-[中文说明](README.zh-CN.md) · [Rendering fix](docs/rendering-fix.md) · [Validation](docs/validation.md) · [Source copies](third_party/COPIES.md) · [Licenses](THIRD_PARTY_NOTICES.md)
+Experimental standalone Mac build for the original Switch release, title ID
+`0100965017338000`, update v458752. Uses the project's shared ARM64 runtime,
+NVN on Metal and TotK shader translator. 中文说明见下方。
 
-This directory contains an independent Apple silicon port of **Super Mario Party Jamboree 2.3.0**, title ID `0100965017338000`, update `v458752`. The opening, character selection and plaza have been exercised locally. This is an **experimental bring-up**, not a claim that every board, minigame, controller or multiplayer mode works.
+**MNG Launcher** builds it: drop your own base game (XCI or NSP) and its 2.3.0 update (NSP) on its window
+([`build.py`](build.py) reads and merges them, then runs the steps below). The rest of this page is the build by hand
+from an extraction already merged.
 
-The game's ARM64 instructions execute natively after an ahead-of-time rewrite. The host supplies the required services and maps NVN to Metal. There is no CPU interpreter, CPU JIT or dynamic CPU translation. Metal compiles shader source through `MTLDevice`; that GPU compilation is separate from native CPU execution. The build-time Ryujinx dependency contains the shader translator only, not its CPU or operating-system emulation.
+## What works
 
-The character geometry fix executes vertex storage writes when rasterizer discard is enabled and transform feedback is disabled. It does not hide triangles, skip character meshes or change character state. See the [root cause and regression test](docs/rendering-fix.md).
+On an Apple silicon Mac running macOS 27.3, the opening movie, character selection,
+plaza, balloon map, Minigame Bay, free play, practice, gameplay and results have
+been exercised with keyboard input. On Mega Wiggler's Tree Party, a solo player
+and three CPUs completed turn one, including the shop, a minigame and its results,
+and started turn two. The in-game settings panel opens with **1**.
+The shared host handles profiles, saves and backups. See [test notes](CHANGELOG.md)
+for the exact scope and remaining graphics warnings.
 
-## Build
+## Prepare once
 
-Use an Apple silicon Mac with Metal 4 support, macOS 26 or later, and Xcode with the macOS 26 SDK or later. This target is macOS only; it does not expose an iOS build. The deployment target is macOS 26; validation was on macOS 27.0.1 (26A434). macOS 26 itself still needs validation.
-
-Build dependencies:
-
-- Python 3.11 or later with `lz4`, `capstone`, `fonttools`, and `backports.zstd` when Python is older than 3.14.
-- `make` and `clang` (Xcode). The .NET SDK **10**, `zstd` and `spirv-cross` come with the build: the build makes them itself, once per Mac, from pinned sources (the repository's `tools/deps`, cached in `~/Library/Caches/MacNativeGames/deps`): no Homebrew.
-- A **local LibHac 0.19.0 NuGet package** supplied with `--libhac-package`. SHA-256: `1431267861db5ff68216315b164f10c0edab4df162cedf5429bf8a143b76de19`. This is an explicit build prerequisite, like .NET and Python packages; it is not redistributed here. An existing local package/cache can supply it. The builder never downloads it and rejects a missing or mismatched package before extraction.
-- The shader translator is included as **binaries only** under `prebuilt/`, with SHA-256 checksums and upstream source provenance. Duplicate translator sources, debug symbols and Humanizer satellite resources are omitted. libvpx remains source-only because it is the host's movie decoder, not a translator dependency.
-- Your own unmodified base NSP or XCI, the **2.3.0 update NSP**, and your own `prod.keys`. These are private build inputs; this repository supplies none of them. Compressed inputs, other updates, DLC and iOS are outside this target's supported scope.
-
-Put the base and update in one directory. The inventory identifies the title through the container ticket or a `[title ID]` tag in the filename; the update also needs `[v458752]`. The executable build IDs and full NSO SHA-256 values are checked after extraction, before rewriting. A filename alone cannot pass those checks. See [expected-2.3.0.json](assets/expected-2.3.0.json).
-
-From the repository root:
-
-```sh
-python3 games/jamboree/scripts/build_jamboree.py \
-  /path/to/your/Jamboree-inputs \
-  --keys /path/to/your/prod.keys \
-  --libhac-package /path/to/local/libhac.0.19.0.nupkg \
-  --work-dir /path/to/private/Jamboree-build \
-  --output '/path/to/private/Super Mario Party Jamboree.app' \
-  --language en-US
-```
-
-Use `--language zh-Hans` for Simplified Chinese. The builder checks the game's supported languages and records the selection in the app. Give a new output path for each build; an existing app is never replaced. Both the work directory and app output must be outside the Git checkout. Allow at least **25 GB free**, more when keeping several app builds. The first shader build takes several minutes and the packaging step copies the private game data into the app.
-
-Alternatively:
+Use a complete Git checkout with symlinks intact, macOS 26 or later, Apple silicon,
+recent Xcode Command Line Tools, Git with `--no-lazy-fetch` and Python 3.14 with
+`compression.zstd`. Start at the repository root in a single shell. Set LOCAL to a
+new, writable directory outside the repository and the extraction. This dependency
+preparation can use the network. It can be done ahead of time.
 
 ```sh
-make -C games/jamboree build \
-  INPUTS=/path/to/your/Jamboree-inputs KEYS=/path/to/your/prod.keys \
-  LIBHAC=/path/to/local/libhac.0.19.0.nupkg WORK=/path/to/private/Jamboree-build \
-  OUTPUT='/path/to/private/Super Mario Party Jamboree.app' LANGUAGE=en-US
+LOCAL="/absolute/path/to/private-jamboree"
+mkdir -p "$LOCAL"
+export MNG_DEPS_CACHE="$LOCAL/deps"
+python3.14 -m venv "$LOCAL/venv"
+PY="$LOCAL/venv/bin/python"
+"$PY" -m pip install -r games/jamboree/requirements.txt
+export OPUS_PREFIX="$(python3 tools/deps prefix opus)"
+export VPX_PREFIX="$(python3 tools/deps prefix libvpx)"
+FONTS="$(python3 tools/deps fonts)"
+CROSS="$LOCAL/SPIRV-Cross"
+git init -q "$CROSS"
+git -C "$CROSS" fetch --depth=1 https://github.com/KhronosGroup/SPIRV-Cross.git \
+    aa217aeb6c9f0ace7a0ab233b28807edf45eb165
 ```
 
-The build is offline once the listed prerequisites are installed and the first build on this Mac has fetched the pinned tools. The wrapper hash-checks the local LibHac package, copies it into `<work>/dependencies/nuget`, and restores `nx_extract` using only that local feed and an explicit NuGet configuration that clears inherited feeds/fallbacks. NuGet auditing is disabled, and the following compile uses `--no-restore`. There is no download fallback. An empty NuGet cache works; an absent local package fails with a clear error. The generated app does not contain LibHac or any .NET tools.
+A local Git repository containing that revision and its blobs also works. The build
+reads the pinned tree directly. It ignores changes in the SPIRV-Cross working tree.
+The project's open fonts are sufficient.
 
-The builder stages every runtime source, script and compiler inside `<work>/source`. It never reads another game directory. Original containers are linked into `<work>/input`; extracted files, rewritten modules, logs, shader packages and caches stay under `<work>/input/0100965017338000_build`. .NET and task caches stay under `<work>/cache` and `<work>/tmp`. A repeat build uses the existing stages' fingerprints. Do not edit generated binaries; change the declared source rules and rebuild from the original inputs.
+## Build offline
 
-No offline Metal compiler is needed in the selected runtime shader mode. The translator DLLs must match their lock; a different installed SPIRV-Cross is reported by the existing compiler adapter. The built app needs neither Python nor .NET. It is locally ad-hoc signed and verified; it is not notarized or distributed here.
-
-## Launch, controls and saves
-
-Open the generated `.app`. Keyboard defaults:
-
-| Keyboard | Game input |
-|---|---|
-| WASD | Left stick |
-| Arrow keys | D-pad |
-| J / K / U / I | A / B / X / Y |
-| Q / E / Z / C | L / R / ZL / ZR |
-| Return / Tab | Plus / Minus |
-| F / G | Left / right stick click |
-
-The macOS menu exposes face-button layout (`auto`, Nintendo labels, Xbox/PlayStation positions), A/B swap and full screen. `auto` recognizes Nintendo-style controller names; a manual choice is useful when a controller reports a generic name. These settings persist in `controller-layout.txt`. Keyboard inputs are unaffected by controller face-button remapping. Physical button presses, motion input and multi-controller play have **not** been verified for this contribution.
-
-Press **F1** or **⌘,** to open the dark in-game settings panel (also available in the app menu). A compact shortcut HUD appears in the upper-right corner:
-
-| Shortcut | Action |
-|---|---|
-| 1 | Show / hide shortcut hints |
-| 3 | Cycle the output cap: automatic, 720p, 1080p, 1440p, 2160p |
-| 6 | Cycle automatic / position / Nintendo-label controller mapping |
-| ⌃⌘F | Enter / leave full screen |
-| Escape (settings panel) | Close settings and return to the game |
-
-The panel applies output, fullscreen and button changes immediately and saves output/hint/controller preferences beside the save directory. The startup-fullscreen checkbox takes effect at the next launch. Existing three-key `controller-layout.txt` files remain compatible. Opening settings clears held keyboard input so it cannot stick after the window changes focus.
-
-**Output caps affect presentation only.** The drawable keeps the window's aspect ratio and never exceeds the window's native pixel dimensions. A 1080p cap on a 4K full-screen view yields 1920×1080 presentation; it does not change the game's internal render targets or provide true higher-resolution rendering. Original picture quality is the only implemented quality mode. MetalFX temporal anti-aliasing is visibly disabled and labeled as unsupported. Controller layout choices change face-button mapping, not the HID device into a single/dual Joy-Con.
-
-Private user state lives in:
-
-```text
-~/Library/Application Support/Super Mario Party Jamboree/
-  save/
-  temp/
-  controller-layout.txt
-  last-launch.log
-```
-
-Rebuilding the app preserves that directory. Back up `save/` before testing a new runtime or changing game versions. The app writes its runtime caches and log outside the signed bundle. `Contents/Resources/game/build-info.json` records the input hashes, rewrite rule hashes, shader chain, shader-input stamp, language and host hash for the build.
-
-## Tests and status
+Set INPUT to your own merged, unmodified **2.3.0** extraction with real sibling
+directories `ExeFS` and `RomFS`. The five required ExeFS files and the expected
+digests are listed in [expected-2.3.0.json](assets/expected-2.3.0.json). A local
+`icon.jpg` beside the directories is optional. Keep the extraction, generated files,
+app, logs, caches and saves private.
 
 ```sh
-python3 -m unittest discover -s tests
-make -C games/jamboree test
-make -C games/jamboree test-gpu WORK=/path/to/private/Jamboree-gpu-tests
-make -C games/jamboree test-ui WORK=/path/to/private/Jamboree-ui-tests
+INPUT="/absolute/path/to/merged-extraction"
+APP="$LOCAL/Super Mario Party Jamboree.app"
+"$PY" games/jamboree/scripts/build_jamboree.py \
+    --input "$INPUT" --shared-fonts "$FONTS" --spirv-cross-source "$CROSS" \
+    --work "$LOCAL/work" --output "$APP" --jobs 6
+codesign --verify --deep --strict "$APP"
+"$APP/Contents/MacOS/Jamboree" --check
+open "$APP"
 ```
 
-The first command is the repository's existing test suite. The game tests use synthetic inputs; the GPU tests need a Metal-capable Mac, but no game data or keys. The UI target requires a macOS GUI session and exercises the actual AppKit controls and output sizing in Chinese and English without game data. Tests do not replace playing the game. See the [validation record](docs/validation.md) for the precise source build, observed scenes, shader failures and untested modes.
+Use an empty work directory and a new app name for each build. Omit `--output`
+to stop before packaging. The builder checks the original files, rewrites the
+three startup modules and 139 registered NROs, verifies the products, compiles the
+native host and prepares the shader seed locally. It then stages and signs the
+app and checks the launcher. Inspect `work/logs/` and `work/build/build-report.json`
+if it fails. A hash mismatch calls for checking the dump and tool versions.
+Do not replace the expected hashes to get past a failure.
 
-## Layout
+## Play and settings
 
-| Path | Purpose |
-|---|---|
-| `runtime/host` | Native loader, service layer and Cocoa/GameController front end |
-| `runtime/gfx` | NVN/Metal layer, shader tools and native GPU regressions |
-| `runtime/tools` | Original NSO reader, AOT rewriter, extraction tool and font builder |
-| `runtime/games/0100965017338000` | Version-gated profile, asserted patch, shader keys and bind metadata |
-| `runtime/third_party` | Source-only runtime dependencies (including the required VP9 movie decoder) |
-| `prebuilt/macos-arm64` | Locked shader translator tooling and checksums; no game shaders |
-| `scripts`, `app`, `assets`, `tests` | Portable build, bundle launcher, input pins and synthetic tests |
-| `third_party/nxnative` | Pinned upstream provenance, local patch record and build orchestrator |
+- Press **Return** for +, **Q + E** for L + R, **J** for A, **K** for B and **U** for Y.
+  Use **WASD** for the left stick and **T F G H** for the D-pad.
+- Press **1** to open or close the common panel. It includes output resolution,
+  controller type, user selection, FXAA or SMAA, CAS sharpening, texture filtering,
+  upscaling and MetalFX Temporal edge smoothing where available. The game controls
+  internal render resolution. Scaling the output changes the drawable size.
+- The default data directory is `~/Library/Application Support/MacNativeGames/Jamboree`.
+  For a separate folder, run the executable directly with an absolute path, e.g.
+  `JAMBOREE_DATA_DIR="$LOCAL/data" "$APP/Contents/MacOS/Jamboree"`.
+  Saves are in `profile/save/`, backups in `backups/`, runtime logs in `last-run.log`.
+- The list contains 1,514 shader keys, 1,536 variants and 1,464 pipeline descriptors.
+  Only keys and bind states are tracked. The first launch can pause while Metal
+  compiles. New scenes may still introduce variants, pipeline states and texture
+  uploads. Replaying the entire game is unnecessary for the listed scenes.
+  A short white transition can also be part of the game's own fade.
 
-The source snapshot is based on nxnative commit `7861e7c1a9913e020600b1cc7f65132427e9cc50` (MIT), with the changes documented in [COPIES.md](third_party/COPIES.md). Do not update these copies implicitly when another game's runtime changes.
+## Tests without game files
+
+```sh
+"$PY" -m unittest discover -s games/jamboree/tests -v
+```
+
+The native tests require the macOS SDK. Two GPU probes need a Metal device.
+See [provenance and licenses](third_party/COPIES.md).
+
+## Optional board check after a private build
+
+Three vertex passes compact visible objects into per-bucket buffers. Metal vertex
+functions cannot use the subgroup operations emitted for these passes. The build
+validates the shader keys and SPIR-V digests and uses one reservation per surviving
+vertex. The shared translator still generates the bindings. The test below reads
+the three local translations and draws synthetic records. It checks bucket counts,
+record contents, duplicates, omissions and writes outside each allocated range.
+
+```sh
+SEED="$LOCAL/work/build/shader-seed"
+xcrun clang -std=gnu11 -O2 -fobjc-arc -Igames/jamboree/third_party/d2r_gfx/gfx/nvn \
+    games/jamboree/tests/compaction.m -framework Foundation -framework Metal \
+    -o "$LOCAL/compaction-test"
+"$LOCAL/compaction-test" "$SEED"/2b5485a2a7*_b.metal \
+    "$SEED"/32815c0491*_b.metal "$SEED"/f442a85d50*_b.metal
+```
+
+For a gameplay check, select Mario Party, CPU opponents and the first board.
+Disable motion minigames for keyboard play. Check arrival, roll the dice and
+follow one round through the minigame, rewards and return to the board.
+
+## 中文说明
+
+这是《超级马力欧派对 空前盛会》Switch 原版 2.3.0 的独立 Mac 构建，
+可以在 MNG Launcher 里打包：把自己的游戏本体（XCI 或 NSP）和 2.3.0 更新（NSP）拖进窗口就行。
+下面是手动构建的步骤，需要 Apple 芯片、macOS 26 或更高版本、
+命令行开发工具、Git、Python 3.14，以及自己已合并更新的原始游戏文件。
+
+1. 在仓库根目录按上方 **Prepare once** 准备依赖。把 LOCAL 换成仓库和游戏文件夹以外的独立目录。
+   这一步可以联网。项目提供的开源字体已通过测试。
+2. 在同一终端运行 **Build offline**。INPUT 指向含 ExeFS 和 RomFS 两个真实子目录的文件夹。
+   构建、翻译着色器、签名和检查均可断网执行。重新构建请使用空工作目录和新的应用名。
+   游戏文件、工作目录、缓存、日志、存档和生成的应用均只供个人本地使用。
+3. 按回车键进入，Q 与 E 同按对应 L 与 R，J 确认、K 返回、U 打开地图，WASD 移动。
+   数字键 **1** 开关设置，可调输出分辨率、控制器类型、抗锯齿、锐化、纹理过滤、放大方式和
+   MetalFX 边缘平滑。内部渲染分辨率由游戏决定。
+4. 无需先通关一次。构建时会按清单准备已知着色器，启动时预热管线。首次进入其他场景仍可能
+   短暂停顿。可在数据目录的 last-run.log 里查看长帧、新建管线和贴图上传耗时。
+5. 已完成首张棋盘的第一回合并进入第二回合。键盘游玩可选 CPU 对手，在玩法设置中关闭体感小游戏。
+   构建后可按上方 **Optional board check** 检查顶点写入。详见 [实测记录](CHANGELOG.md)。

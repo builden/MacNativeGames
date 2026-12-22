@@ -1,6 +1,6 @@
 /* Switch 2 SDK calls that go through services this host does not serve (GAME_NS2; docs/ns2-port.md). Each is what an offline
-   Mac has to report: no HDR or VRR output, no Joy-Con 2 mouse sensor, no GameShare guest, a fixed graphics scale tier. The
-   behaviour is ported from seedds/nxnative (MIT): commit 8dd0c98a (dm/host/hle_misc.c, hle_hid.c, hle_oe.c, hle_audren.c,
+   Mac has to report: no HDR or VRR output, no Joy-Con 2 mouse sensor, a fixed graphics scale tier (GameShare: console_pages.c).
+   The behaviour is ported from seedds/nxnative (MIT): commit 8dd0c98a (dm/host/hle_misc.c, hle_hid.c, hle_oe.c, hle_audren.c,
    dm/gfx/hle_vi.c) and its nv::InitCheck (dm/gfx/hle_nv.c), all found on Donkey Kong Bananza. They are matched by the
    game's imports (runtime_override, services.c), like every other host function here. */
 #include "runtime.h"
@@ -59,27 +59,6 @@ static uint32_t jcms_handle(const uint32_t *id, const uint32_t *type) { return (
 static void jcms_start_stop(const uint32_t *h) { (void)h; }
 static int jcms_states(void *out, int n, const uint32_t *h) { (void)out; (void)n; (void)h; return 0; }
 
-/* ---------- streamplay: GameShare / GameChat streaming (stpl:u) ----------
-   Bananza initializes it at boot. The host streams to nobody: the library is ready, no session is open and no guest is
-   connected, so every guest query has nothing to report. Opening a session is a player action and stays unhooked. */
-static uint32_t stpl_mem_size(int type, int mode, int n) { (void)type; (void)mode; (void)n; return 0x1000; }   /* PokeDinner answers 0 (stpl:u command 300); the page Bananza was played with stays (Pokopia runs with either) */
-static Result stpl_init(int type, int mode, void *work, size_t size) { (void)type; (void)mode; (void)work; (void)size; return RES_OK; }
-static void stpl_fini(void) {}
-static uint8_t stpl_event[0x80] __attribute__((aligned(16)));   /* the connection state event: bound, never signaled */
-static void *stpl_conn_event(void) { static atomic_int bound; if (!atomic_exchange(&bound, 1)) hle_bind_system_event(stpl_event, 0); return stpl_event; }
-static void stpl_conn_state(uint32_t *s) { *s = 0; }   /* not connected */
-static _Atomic uint32_t stpl_styles, stpl_hold;
-static void stpl_set_styles(uint32_t s) { stpl_styles = s; }
-static uint32_t stpl_get_styles(void) { return stpl_styles; }
-static void stpl_set_hold(uint32_t t) { stpl_hold = t; }
-static uint32_t stpl_get_hold(void) { return stpl_hold; }
-static void stpl_hid_features(uint32_t s) { (void)s; }
-static uint32_t stpl_pad_style(const void *id) { (void)id; return 0; }
-static int stpl_none3(void *out, int n, const void *id) { (void)out; (void)n; (void)id; return 0; }
-static int stpl_none4(void *h, int n, const void *id, uint32_t style) { (void)h; (void)n; (void)id; (void)style; return 0; }
-static void stpl_vib_info(uint64_t *info, const void *h) { (void)h; *info = 0; }
-static uint32_t stpl_jcms_handle(const void *id, const void *type) { (void)id; (void)type; return 0; }
-
 /* ---------- oe: the graphics scale (through am's IGraphicsScalingParametersFunctions, a session the host never opened) ----------
    The SDK maps the parameter's first word 10 / 20 / 30 to scale 0 / 1 / 2; Bananza keeps it as a draw-size tier. Which tier
    the console reports in which mode is not measured (open, as in nxnative): 0 handheld, 1 docked, following the mode.
@@ -107,8 +86,22 @@ static Result ec_request(void *self, void *resp, const void *uid, int method, co
 static Result ec_size(void *self, size_t *n) { (void)self; if (n) *n = 0; return RES_FAIL; }
 static Result ec_get(void *self, void *buf, size_t n) { (void)self; (void)buf; (void)n; return RES_FAIL; }
 static Result ec_show_product(uint64_t ns_uid, const void *user) { (void)ns_uid; (void)user; fprintf(stderr, "[ns2] eShop product page: not available offline\n"); return RES_FAIL; }
+/* ---------- gs: the graphics frame length ----------
+   nn::oe::SetGraphicsTargetFrameRate(fps) hands the system a frame length mode (sdk 20.5: 3 above 119 fps, 2 above 59,
+   else 1; SetGraphicsTargetFrameRateAuto 0) through nn::gs::sdk::SetGraphicsFrameLengthMode, which sends it to the gs
+   service on the session nn::gsv::GetUserSession returns. The host has no gs service and that session is null: Tears of
+   the Kingdom NS2 stopped in SdkMutexType::Lock(nullptr) when it asked for 60 fps at start (2026-12-10). Replacing the gs
+   call covers every nn::oe wrapper. The host's presenter keeps its own clock and the game's NVN swap interval; the mode
+   is recorded and logged. A mode the SDK has no value for stops the game, as the SDK aborts. */
+static atomic_uint gs_frame_mode;   /* mode + 1; 0 = not set */
+static void gs_frame_length(unsigned mode) {
+    static const char *const rate[4] = {"set by the system", "under 60 fps", "60 to 119 fps", "120 fps or more"};
+    if (mode >= 4) { fprintf(stderr, "[ns2] gs::SetGraphicsFrameLengthMode(%u): not a mode\n", mode); runtime_fail("graphics frame length mode out of range"); }
+    if (atomic_exchange(&gs_frame_mode, mode + 1) != mode + 1)
+        fprintf(stderr, "[ns2] gs::SetGraphicsFrameLengthMode(%u): the game targets %s; the host's presenter keeps the NVN swap interval\n", mode, rate[mode]);
+}
 static void aoc_lost(const int *idx, int n) { (void)idx; fprintf(stderr, "[ns2] aoc::ShowAddOnContentLostError (%d entries): the error applet is not shown\n", n); }
-#ifndef GAME_DKB   /* Bananza's add-on content is mounted by aoc_romfs.c */
+#if !defined(GAME_DKB) && !defined(GAME_BOTW2)   /* their add-on content is mounted by aoc_romfs.c */
 /* Add-on content is not packed for this Switch 2 game (docs/ns2-port.md, open): no volume to mount. */
 static Result aoc_query(uint64_t *size, int index) { (void)index; if (size) *size = 0; return RES_OK; }
 static Result aoc_mount(const char *name, int index, void *cache, size_t size) {
@@ -128,8 +121,8 @@ static Result to_posix(int *count, int64_t *out, int n, const CalendarTime *ct) 
 
 /* ---------- More of the Switch 2 SDK (Pokemon Pokopia; from xFractals/pokopia-native's nxnative patch, MIT) ----------
    The Joy-Con 2 mouse (Nmouse) and its sensor: none on the host. The hid library's vibration classes (players, targets,
-   converters, node connections): inert, as the game's rumble files have no host device yet. GameShare sessions: none.
-   The server environment is production (0). */
+   converters, node connections): inert, as the game's rumble files have no host device yet. The server environment
+   is production (0). */
 static Result ok_result(void) { return RES_OK; }
 static void no_op(void) {}
 static uint64_t zero_word(void) { return 0; }
@@ -139,8 +132,6 @@ static Result zero_out32(uint32_t *out) { if (out) *out = 0; return RES_OK; }
 static Result jcms_state(uint8_t *out, const void *h) { (void)h; if (out) memset(out, 0, 32); return RES_OK; }
 static Result album_fail(void) { return 0x1u; }
 static void app_error(const void *arg) { (void)arg; fprintf(stderr, "[ns2] err::ShowApplicationError: the error applet is not shown\n"); }
-static Result stpl_nickname(char *out) { if (out) *out = 0; return RES_OK; }
-static Result stpl_open_session(uint8_t *info, const void *cfg) { (void)cfg; if (info) memset(info, 0, 0x40); return RES_OK; }
 
 void *runtime_ns2_override(const char *name) {
     static const struct { const char *name; void *fn; } map[] = {
@@ -162,34 +153,17 @@ void *runtime_ns2_override(const char *name) {
         {"_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf", audio_set_volume},
         {"_ZN2nn5audio26GetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameE", audio_volume},
         {"_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE", audio_notification},
+        /* SDK 21's name of the same call (Splatoon Raiders main+0x353b4d8; seedds/nxnative hle_audren.c, MIT). The SDK
+           asks aud:u for it and aborts on the unserved session. The output never changes, so the event is bound and never
+           signaled. The release destroys the event in nxnative; the host's event layer has no destroy, so it is a no-op. */
+        {"_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE", audio_notification},
+        {"_ZN2nn5audio36ReleaseAudioOutputDeviceNotificationEPNS_2os11SystemEventE", no_op},
         {"_ZN2nn3hid14InitializeJcmsEPvm", jcms_init},
         {"_ZN2nn3hid12FinalizeJcmsEv", jcms_fini},
         {"_ZN2nn3hid13GetJcmsHandleERKjRKNS0_8JcmsTypeE", jcms_handle},
         {"_ZN2nn3hid9StartJcmsERKNS0_10JcmsHandleE", jcms_start_stop},
         {"_ZN2nn3hid8StopJcmsERKNS0_10JcmsHandleE", jcms_start_stop},
         {"_ZN2nn3hid13GetJcmsStatesEPNS0_9JcmsStateEiRKNS0_10JcmsHandleE", jcms_states},
-        {"_ZN2nn10streamplay21GetRequiredMemorySizeENS0_14StreamPlayTypeENS0_13StreamingModeEi", stpl_mem_size},
-        {"_ZN2nn10streamplay10InitializeENS0_14StreamPlayTypeENS0_13StreamingModeEPvm", stpl_init},
-        {"_ZN2nn10streamplay8FinalizeEv", stpl_fini},
-        {"_ZN2nn10streamplay30GetConnectionStateChangedEventEv", stpl_conn_event},
-        {"_ZN2nn10streamplay18GetConnectionStateEPNS0_15ConnectionStateE", stpl_conn_state},
-        {"_ZN2nn10streamplay29SetSupportedGuestNpadStyleSetENS_4util10BitFlagSetILi32ENS_3hid12NpadStyleTagEEE", stpl_set_styles},
-        {"_ZN2nn10streamplay29GetSupportedGuestNpadStyleSetEv", stpl_get_styles},
-        {"_ZN2nn10streamplay23SetGuestNpadJoyHoldTypeENS_3hid15NpadJoyHoldTypeE", stpl_set_hold},
-        {"_ZN2nn10streamplay23GetGuestNpadJoyHoldTypeEv", stpl_get_hold},
-        {"_ZN2nn10streamplay25SetSupportedHidFeatureSetENS_4util10BitFlagSetILi32ENS0_13HidFeatureTagEEE", stpl_hid_features},
-        {"_ZN2nn10streamplay19GetGuestPadStyleSetERKNS0_10GuestPadIdE", stpl_pad_style},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid16NpadFullKeyStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid17NpadHandheldStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid16NpadJoyDualStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid17NpadJoyRightStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid16NpadJoyLeftStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay28GetGuestSixAxisSensorHandlesEPNS0_24GuestSixAxisSensorHandleEiRKNS0_10GuestPadIdENS_4util10BitFlagSetILi32ENS_3hid12NpadStyleTagEEE", stpl_none4},
-        {"_ZN2nn10streamplay27GetGuestSixAxisSensorStatesEPNS0_23GuestSixAxisSensorStateEiRKNS0_24GuestSixAxisSensorHandleE", stpl_none3},
-        {"_ZN2nn10streamplay30GetGuestVibrationDeviceHandlesEPNS0_26GuestVibrationDeviceHandleEiRKNS0_10GuestPadIdENS_4util10BitFlagSetILi32ENS_3hid12NpadStyleTagEEE", stpl_none4},
-        {"_ZN2nn10streamplay27GetGuestVibrationDeviceInfoEPNS_3hid19VibrationDeviceInfoERKNS0_26GuestVibrationDeviceHandleE", stpl_vib_info},
-        {"_ZN2nn10streamplay18GetGuestJcmsHandleERKNS0_10GuestPadIdERKNS_3hid8JcmsTypeE", stpl_jcms_handle},
-        {"_ZN2nn10streamplay18GetGuestJcmsStatesEPNS0_14GuestJcmsStateEiRKNS0_15GuestJcmsHandleE", stpl_none3},
         {"_ZN2nn2oe23GetCurrentGraphicsScaleEv", oe_graphics_scale},
         {"_ZN2nn2oe42SetGraphicsScaleChangedNotificationEnabledEb", oe_graphics_scale_notify},
         {"_ZN2nv9InitCheckEv", nv_init_check},
@@ -200,12 +174,7 @@ void *runtime_ns2_override(const char *name) {
         {"_ZN2nn2vi8FinalizeEv", no_op}, {"_ZN2nn2vi12CloseDisplayEPNS0_7DisplayE", no_op}, {"_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", no_op},
         {"_ZN2nn5album10InitializeEv", ok_result}, {"_ZN2nn5album8FinalizeEv", no_op}, {"_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionE", album_fail},
         {"_ZN2nn3err20ShowApplicationErrorERKNS0_19ApplicationErrorArgE", app_error},
-        {"_ZN2nn10streamplay12CloseSessionEv", ok_result}, {"_ZN2nn10streamplay14StartStreamingEv", ok_result},
-        {"_ZN2nn10streamplay24CreateIndividualDisplaysEi", ok_result}, {"_ZN2nn10streamplay21GetNativeWindowHandleENS0_7GuestIdE", zero_word},
-        {"_ZN2nn10streamplay21WriteGuestAudioStreamENS0_7GuestIdEPKvi", ok_result},
-        {"_ZN2nn10streamplay13GetGuestNsaIdEPNS_7account23NetworkServiceAccountIdENS0_7GuestIdE", zero_out64},
-        {"_ZN2nn10streamplay16GetGuestNicknameEPNS_7account8NicknameENS0_7GuestIdE", stpl_nickname},
-        {"_ZN2nn10streamplay31OpenSessionWithMatchmakeSupportEPNS0_11SessionInfoERKNS0_15MatchmakeConfigE", stpl_open_session},
+        {"_ZN2nn2gs3sdk26SetGraphicsFrameLengthModeENS1_23GraphicsFrameLengthModeE", gs_frame_length},
         {"_ZN2nn3hid16InitializeNmouseEPvmii", ok_result}, {"_ZN2nn3hid14FinalizeNmouseEv", no_op},
         {"_ZN2nn3hid16GetNmouseHandlesEPNS0_12NmouseHandleEij", zero_word},
         {"_ZN2nn3hid21GetMergedNmouseHandleEPNS0_12NmouseHandleE", zero_out64},
@@ -229,7 +198,7 @@ void *runtime_ns2_override(const char *name) {
         {"_ZN2nn2ec19ShopServiceAccessor13AsyncResponse3GetEPvm", ec_get},
         {"_ZN2nn2ec22ShowShopProductDetailsENS0_5NsUidERKNS_7account10UserHandleE", ec_show_product},
         {"_ZN2nn3aoc25ShowAddOnContentLostErrorEPKii", aoc_lost},
-#ifndef GAME_DKB
+#if !defined(GAME_DKB) && !defined(GAME_BOTW2)
         {"_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", aoc_query}, {"_ZN2nn2fs17MountAddOnContentEPKciPvm", aoc_mount},
 #endif
         {"_ZN2nn2oe24SetAlbumImageOrientationENS_5album16ImageOrientationE", album_orientation},
