@@ -59,6 +59,9 @@ void hle_signal_system_event(void *event);
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#ifdef MNG_SHARED_USERS
+#include "../../common/users.h"
+#endif
 typedef struct{uint64_t lo,hi;} Uid;
 typedef struct{Uid uid;uint64_t token;} UserHandle;
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN) || defined(GAME_WONDER)
@@ -75,6 +78,7 @@ static Uid local;
 #else
 static Uid local;   /* the user this run opened with; runtime_users_choose never touches it */
 static RuntimeUser users[RUNTIME_USERS_MAX];
+static RuntimeUser runningUser;
 static int usersCount,usersActive,externalSaveMode;   /* usersActive: the user the next launch opens with */
 static char usersDir[4096];
 #define EXTERNAL_SAVE_UID_LO 0x78626c0000000001ULL   /* matches nxnative player 1 UID: 53574e415449564578626c0000000001 */
@@ -124,7 +128,7 @@ static uint64_t tokens[64],nextToken=1;
 #if defined(GAME_KIRBY)
 #else
 
-static const RuntimeUser *user_of(const Uid *uid){for(int i=0;i<usersCount;i++)if(users[i].lo==uid->lo&&users[i].hi==uid->hi)return &users[i];return NULL;}
+static const RuntimeUser *user_of(const Uid *uid){if((local.lo||local.hi)&&uid->lo==local.lo&&uid->hi==local.hi)return &runningUser;for(int i=0;i<usersCount;i++)if(users[i].lo==uid->lo&&users[i].hi==uid->hi)return &users[i];return NULL;}
 static void hex32(char out[33],const RuntimeUser *u){snprintf(out,33,"%016llx%016llx",(unsigned long long)u->hi,(unsigned long long)u->lo);}
 /* 32 hex digits, high half first, the way hex32 (and the save directory's name, fs_host.c) write them. strtoull
    would take the whole digit run for one half, so each half is cut out and read on its own. */
@@ -186,12 +190,42 @@ static int users_file_load(void){
  }
  fclose(f);return marked;
 }
+#ifdef MNG_SHARED_USERS
+/* Keep each game's users.txt readable while names and new IDs come from the shared store. */
+static void merge_shared_users(void){
+ if(!getenv("MNG_USERS_DIR"))return;
+ MngUser shared[MNG_USERS_MAX];int count=mng_users_list(shared,MNG_USERS_MAX),changed=0;
+ if(count<1)runtime_fail("cannot read shared local users");
+ RuntimeUser previous[RUNTIME_USERS_MAX],next=users[usersActive];int previousCount=usersCount;
+ memcpy(previous,users,sizeof previous);
+ RuntimeUser merged[RUNTIME_USERS_MAX]={0};merged[0]=previous[0];int mergedCount=1,nextIndex=0;
+ for(int i=1;i<count;i++){
+  Uid uid;if(!parse32(shared[i].id,&uid))runtime_fail("invalid shared local user");
+  if(uid.lo==merged[0].lo&&uid.hi==merged[0].hi)runtime_fail("shared user conflicts with this game's default identity");
+  RuntimeUser *u=&merged[mergedCount++];u->lo=uid.lo;u->hi=uid.hi;snprintf(u->name,sizeof u->name,"%s",shared[i].name);
+  if(next.lo==uid.lo&&next.hi==uid.hi)nextIndex=mergedCount-1;
+ }
+ if(mergedCount!=previousCount||nextIndex!=usersActive)changed=1;
+ for(int i=0;i<mergedCount&&!changed;i++)if(merged[i].lo!=previous[i].lo||merged[i].hi!=previous[i].hi||strcmp(merged[i].name,previous[i].name))changed=1;
+ memcpy(users,merged,sizeof users);usersCount=mergedCount;usersActive=nextIndex;
+ if(changed)users_file_save();
+}
+#endif
 #endif
 #endif
 #endif
 #endif
 static void initialize(void){
  lock_acquire();if(local.lo||local.hi){lock_release();return;}
+#ifdef GAME_TOMODACHI
+ const char *chosen=getenv("MNG_USER_ID");
+ if(chosen&&strcmp(chosen,"default")){
+  char half[17],*end;half[16]=0;if(strlen(chosen)!=32)runtime_fail("invalid selected user");
+  memcpy(half,chosen,16);local.hi=strtoull(half,&end,16);if(end!=half+16)runtime_fail("invalid selected user");
+  memcpy(half,chosen+16,16);local.lo=strtoull(half,&end,16);if(end!=half+16||(!local.lo&&!local.hi))runtime_fail("invalid selected user");
+  lock_release();return;
+ }
+#endif
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN) || defined(GAME_WONDER)
  const char *dir=getenv("TOTK_PROFILE_DIR");if(!dir)dir="user-data";
 #else
@@ -210,7 +244,7 @@ static void initialize(void){
   externalSaveMode=1;
   users[0].lo=EXTERNAL_SAVE_UID_LO;users[0].hi=EXTERNAL_SAVE_UID_HI;strcpy(users[0].name,"Local");
   usersCount=1;usersActive=0;
-  local.lo=users[0].lo;local.hi=users[0].hi;
+  local.lo=users[0].lo;local.hi=users[0].hi;runningUser=users[0];
   lock_release();
   fprintf(stderr,"[totk] external DM_SAVE mode: fixed UID 53574e415449564578626c0000000001\n");
   return;
@@ -288,7 +322,20 @@ static void initialize(void){
  }
 loaded:
  usersActive=marked>=0?marked:0;
+#ifdef MNG_SHARED_USERS
+ merge_shared_users();
+ const char *selected=getenv("MNG_USER_ID");
+ if(selected&&*selected){
+  int pick=0;
+  if(strcmp(selected,"default")){
+   Uid uid;if(!parse32(selected,&uid))runtime_fail("invalid selected user");
+   const RuntimeUser *u=user_of(&uid);if(!u)runtime_fail("selected user missing");pick=(int)(u-users);
+  }
+  if(pick!=usersActive){usersActive=pick;users_file_save();}
+ }
+#endif
  local.lo=users[usersActive].lo;local.hi=users[usersActive].hi;
+ runningUser=users[usersActive];
  lock_release();
  fprintf(stderr,"[totk] %d local user(s), \"%s\" in force\n",usersCount,users[usersActive].name);
 #endif
@@ -354,7 +401,11 @@ static uint32_t nsa_unavailable(void){return NSA_UNAVAILABLE;}
 #if defined(GAME_MVDK) || defined(GAME_WONDER)
 #elif defined(GAME_LM3) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN)
 static uint32_t existence(unsigned char *out,const Uid *uid){if(!out||!uid)return 0x7c67;initialize();*out=same(uid);return 0;}
+#ifdef GAME_TOMODACHI
+static uint32_t nickname(char *out,const Uid *uid){initialize();if(!out||!same(uid))return 0x7c67;const char *name=getenv("MNG_USER_NAME");size_t n=name?strnlen(name,33):0;if(!n||n>32){name="Local";n=5;}memset(out,0,33);memcpy(out,name,n);return 0;}
+#else
 static uint32_t nickname(char *out,const Uid *uid){initialize();if(!out||!same(uid))return 0x7c67;memset(out,0,33);memcpy(out,"Local",5);return 0;}
+#endif
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_SSBU) || defined(GAME_TMNT)
 static uint32_t existence(unsigned char *out,const Uid *uid){if(!out||!uid)return 0x7c67;initialize();*out=same(uid);return 0;}
@@ -428,7 +479,11 @@ static uint32_t pop_open_users(int *count,UserHandle *out,int max){if(!count||(m
 /* ---------- the settings panel's User page (runtime/users.h) ---------- */
 int runtime_users_get(RuntimeUser *out,int max){
  initialize();if(!out||max<0)return 0;
- lock_acquire();int n=0;for(int i=0;i<usersCount&&n<max;i++)out[n++]=users[i];lock_release();return n;
+ lock_acquire();
+#ifdef MNG_SHARED_USERS
+ merge_shared_users();
+#endif
+ int n=0;for(int i=0;i<usersCount&&n<max;i++)out[n++]=users[i];lock_release();return n;
 }
 int runtime_users_active(RuntimeUser *out){   /* the user this run opened with (local), not the next launch's */
  initialize();if(!out)return -1;
@@ -442,9 +497,20 @@ int runtime_users_add(const char *name){
  initialize();if(!name)return -1;
  lock_acquire();
  if(externalSaveMode){lock_release();return -1;}
+#ifdef MNG_SHARED_USERS
+ merge_shared_users();
+#endif
+ if(usersCount>=RUNTIME_USERS_MAX){lock_release();return -1;}
  RuntimeUser *u=&users[usersCount];
- if(usersCount>=RUNTIME_USERS_MAX||!clean_name(u->name,name)){lock_release();return -1;}
- Uid uid;do{arc4random_buf(&uid,sizeof uid);}while((!uid.lo&&!uid.hi)||user_of(&uid));
+ if(!clean_name(u->name,name)){lock_release();return -1;}
+ Uid uid;
+#ifdef MNG_SHARED_USERS
+ if(getenv("MNG_USERS_DIR")){
+  MngUser added;if(mng_users_add(u->name,&added)||!parse32(added.id,&uid)){lock_release();return -1;}
+  snprintf(u->name,sizeof u->name,"%s",added.name);
+ }else
+#endif
+ do{arc4random_buf(&uid,sizeof uid);}while((!uid.lo&&!uid.hi)||user_of(&uid));
  u->lo=uid.lo;u->hi=uid.hi;usersCount++;
  users_file_save();
  lock_release();

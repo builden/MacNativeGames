@@ -575,6 +575,7 @@ def prepare_work(work, py, logs):
     # update from main stopped on a branch's nvn_pool_sources.m). The excluded folders (WORK_COPY_SKIP: the build's own
     # output) and game files are never deleted: rsync leaves excluded paths alone.
     sync_folder(GAME, tree, excludes, logs / 'sources.log')
+    sync_folder(REPO / 'games/common', work / 'common', excludes, logs / 'sources-common.log')
     # zeldaVR's modules (games/totk/zeldaVR links to them in the repository): into the tree, where the Makefile and the
     # iOS project take them; VR stays off unless TOTK_VR_CONTROL is set
     sync_folder(REPO / 'zeldaVR', tree / 'zeldaVR', excludes, logs / 'sources-zeldavr.log')
