@@ -93,6 +93,10 @@ class Small(unittest.TestCase):
                 self.assertEqual(self.changed(), set(GAMES))
                 self.before = self.digests()
 
+    def test_standalone_fork_sources_change_no_launcher_game(self):
+        self.write('fork/mkw/runtime/loader.c', 'updated standalone build')
+        self.assertEqual(self.changed(), set())
+
     def test_a_shared_file_changes_the_games_that_link_it(self):
         self.write('shared/runtime/sound.h', 'louder')
         self.assertEqual(self.changed(), {'one', 'both'})

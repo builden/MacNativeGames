@@ -30,7 +30,7 @@ FILE = '.mng-code.json'   # in the source archive a Launcher carries, and in eve
 
 # Never part of a game's app: top-level names, folders of any depth, and tools that only work on the repository or window
 # (tests/test_game_code.py: no build names one of them). vendor/ holds the sources the checked-in translators were made of.
-TOP = {'.claude', '.githooks', '.github', '.gitignore', 'LICENSE', 'Makefile', 'docs', 'launcher', 'tests',
+TOP = {'.claude', '.githooks', '.github', '.gitignore', 'LICENSE', 'Makefile', 'docs', 'fork', 'launcher', 'tests',
        'vendor', 'windows_games'}
 FOLDERS = {'tests', 'docs', 'ios', 'ios-arm64'}
 TOOLS = ('tools/builder/', 'tools/builder_jobs/', 'tools/ui_pack/', 'tools/tkmm/', 'tools/game_code.py',
