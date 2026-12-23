@@ -19,12 +19,15 @@ def check(work, gpu):
     subprocess.run([python, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v'], cwd=tree, check=True)
     port.run(['make', f'-j{min(os.cpu_count() or 4, 8)}', 'binary'], logs / 'binary.log', cwd=tree)
     port.compile_launcher(tree, logs)
-    for name, source, flags in (
-        ('nvn2', 'tests/nvn2_shader.c', []),
-        ('switch-left', 'tests/switch_left/probe.c', ['-Iruntime']),
+    gfx = Path('third_party/d2r_gfx/gfx')
+    texture_sources = [gfx / path for path in ('nvn/nvn_tex.c', 'tex/nvn_deswizzle.c')]
+    for name, sources, flags in (
+        ('nvn2', ['tests/nvn2_shader.c'], []),
+        ('switch-left', ['tests/switch_left/probe.c'], ['-Iruntime']),
+        ('deswizzle-rows', ['tests/deswizzle_rows.c', *texture_sources], ['-DGAME_MKW=1']),
     ):
         exe = tree / 'build' / f'check-{name}'
-        port.run(['xcrun', 'clang', '-Wall', '-Wextra', '-Werror', *flags, source, '-o', exe],
+        port.run(['xcrun', 'clang', '-Wall', '-Wextra', '-Werror', *flags, *sources, '-o', exe],
                  logs / f'{name}.log', cwd=tree)
         subprocess.run([exe], cwd=tree, check=True, timeout=30)
     if gpu:
@@ -33,8 +36,7 @@ def check(work, gpu):
                   'tests/traffic_palette.m', '-framework', 'Foundation', '-framework', 'Metal', '-o', exe],
                  logs / 'traffic-palette.log', cwd=tree)
         subprocess.run([exe], cwd=tree, check=True, timeout=30)
-        gfx = Path('third_party/d2r_gfx/gfx')
-        sources = [gfx / path for path in ('nvn/nvn_tex.c', 'tex/nvn_deswizzle.c', 'tex/nvn_deswizzle_gpu.m')]
+        sources = [*texture_sources, gfx / 'tex/nvn_deswizzle_gpu.m']
         for name, extra in (('switch2_gob', []), ('sparse_tex', [gfx / 'tex/nvn_sparse_tex.m'])):
             exe = tree / 'build' / f'check-{name}'
             port.run(['xcrun', 'clang', '-mmacosx-version-min=26.0', '-DGAME_MKW=1', '-fobjc-arc',
