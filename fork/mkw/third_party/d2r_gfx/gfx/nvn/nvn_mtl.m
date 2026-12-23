@@ -13498,6 +13498,87 @@ static id<MTL4ComputeCommandEncoder> disp_enc(void) {
     if (g_disp_n % 20000 == 0) MLOG("[nvn] 计算派发 至 %llu 次：其中 %llu 次（%.0f%%）接在已开的计算编码器里，没有另开编码器", (unsigned long long)g_disp_n, (unsigned long long)g_disp_shared, 100.0 * (double)g_disp_shared / (double)g_disp_n);
     return g_blit;
 }
+static uint64_t first_store_target(const nvn_refl *rf, unsigned i, uint64_t *gpu) {
+    const p_bind_buf *u = &S.ssbo[5][rf->first[i].reg];
+    const uint64_t offset = (uint64_t)rf->first[i].word * 4;
+    if (!u->addr || (u->addr & 3) || (u->size && offset + 4 > u->size) || u->addr > UINT64_MAX - offset)
+        return 0;
+    void *base, *store;
+    uint64_t base_offset, store_offset;
+    uint64_t addr = u->addr + offset;
+    if (!mtl_addr(u->addr, u->size ? u->size : 1, &base, &base_offset) ||
+        !mtl_gpu_addr(addr, 4, &store, &store_offset, gpu) || base != store)
+        return 0;
+    return addr;
+}
+/* Run hoisted counter stores on the GPU before dispatching any workgroup. */
+static void dispatch_first_stores(const nvn_refl *rf) {
+    for (unsigned i = 0; i < rf->nfirst; i++) {
+        uint64_t gpu, addr = first_store_target(rf, i, &gpu);
+        if (addr) mtl_sub_update(&rf->first[i].value, addr, 4);
+    }
+    upd_flush();
+}
+static id<MTLComputePipelineState> g_first_store_ps;
+static id<MTL4ArgumentTable> g_first_store_args;
+static int first_store_gpu_prepare(void) {
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        NSString *source = @"#include <metal_stdlib>\n"
+            "kernel void first_store(device const uint *grid [[buffer(0)]],"
+            " device uint *a [[buffer(1)]], device uint *b [[buffer(2)]],"
+            " device uint *c [[buffer(3)]], device uint *d [[buffer(4)]],"
+            " constant uint *p [[buffer(5)]]) {"
+            " if (!grid[0] || !grid[1] || !grid[2]) return;"
+            " if (p[0] & 1) *a = p[1]; if (p[0] & 2) *b = p[2];"
+            " if (p[0] & 4) *c = p[3]; if (p[0] & 8) *d = p[4]; }";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"first_store"];
+        if (fn) g_first_store_ps = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+        if (g_first_store_ps) {
+            MTL4ArgumentTableDescriptor *desc = [MTL4ArgumentTableDescriptor new];
+            desc.maxBufferBindCount = 6;
+            g_first_store_args = [g_dev newArgumentTableWithDescriptor:desc error:&err];
+        }
+        if (g_first_store_args) MLOG("[first-store] indirect counter initialization on the GPU");
+        else MLOG("[first-store] GPU initialization unavailable: %s", err.localizedDescription.UTF8String ?: "no kernel");
+    }
+    return g_first_store_args != nil;
+}
+static void dispatch_indirect_first_stores(id<MTL4ComputeCommandEncoder> ce, const nvn_refl *rf,
+                                          id<MTLBuffer> *arg, uint64_t *offset, uint64_t *gpu) {
+    uint32_t params[5] = {0};
+    for (unsigned i = 0; i < rf->nfirst; i++) {
+        uint64_t target_gpu, addr = first_store_target(rf, i, &target_gpu);
+        if (!addr) continue;
+        usnap_drop(addr, 4);
+        [g_first_store_args setAddress:target_gpu atIndex:i + 1];
+        params[0] |= 1u << i;
+        params[i + 1] = rf->first[i].value;
+    }
+    if (!params[0]) return;
+
+    // The reset and the dispatch consume the same snapshot even if a store aliases the argument buffer.
+    __unsafe_unretained id<MTLBuffer> snapshot, param_buffer;
+    uint8_t *cpu;
+    uint64_t snapshot_gpu, param_gpu;
+    size_t snapshot_off = arena_alloc_u(12, &snapshot, NULL, &snapshot_gpu);
+    arena_alloc_u(sizeof params, &param_buffer, &cpu, &param_gpu);
+    memcpy(cpu, params, sizeof params);
+    enc_b_copy_buffer(ce, *arg, *offset, snapshot, snapshot_off, 12);
+    [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:bar_vis()];
+    [g_first_store_args setAddress:snapshot_gpu atIndex:0];
+    [g_first_store_args setAddress:param_gpu atIndex:5];
+    [ce setArgumentTable:g_first_store_args];
+    enc_c_pso(ce, g_first_store_ps);
+    enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit | MTLStageDispatch visibilityOptions:bar_vis()];
+    *arg = snapshot;
+    *offset = snapshot_off;
+    *gpu = snapshot_gpu;
+}
 static void dispatch(const p_dispatch *dp) {
     zskip_clear();
     if (!S.prog) { RED_ONCE(27, "派发前没有绑定程序"); return; }
@@ -13531,7 +13612,7 @@ static void dispatch(const p_dispatch *dp) {
         hm_put_id(&g_cps, &k, ps);
     }
     if (g_nupd) upd_guard_stage(cs, 5);   // TOTK: renamed uniform updates touched by this dispatch's storage / texture buffers
-    if (cs->builtin && g_ind_cs_args) {   // MKW: a built-in kernel reads its counts on the CPU: read the indirect arguments back
+    if (g_ind_cs_args && (cs->builtin || (cs->rf.nfirst && !first_store_gpu_prepare()))) {
         uint32_t a[3] = {0}; void indirect_read(uint64_t address, void *out, size_t size); indirect_read(g_ind_cs_args, a, 12);
         if (!a[0] || !a[1] || !a[2] || a[0] > INT32_MAX || a[1] > INT32_MAX || a[2] > INT32_MAX) return;
         p_dispatch d = {(int32_t)a[0], (int32_t)a[1], (int32_t)a[2], dp->caller}; g_ind_cs_args = 0; dispatch(&d); return;
@@ -13556,6 +13637,10 @@ static void dispatch(const p_dispatch *dp) {
     }
     const uint16_t *tg = cs->rf.tg;
     if (!tg[0]) { RED_ONCE(29, "计算着色器缺线程组大小反射"); return; }
+    if (cs->rf.nfirst && !g_ind_cs_args) {
+        if (dp->x <= 0 || dp->y <= 0 || dp->z <= 0) return;
+        dispatch_first_stores(&cs->rf);
+    }
     rp_end();
     int reuse = disp_reuse_on() && !pg_on();
     /* TOTK_DISP_PREARGS (default on): when this dispatch opens the compute encoder after a streamed render pass, disp_enc
@@ -13590,10 +13675,16 @@ static void dispatch(const p_dispatch *dp) {
         void *ab; uint64_t ao, ag;
         if (!mtl_gpu_addr(g_ind_cs_args, 12, &ab, &ao, &ag)) { RED_ONCE(94, "indirect dispatch arguments %#llx outside a memory pool", (unsigned long long)g_ind_cs_args); if (!reuse) enc_c_end(ce); return; }
         id<MTL4ComputeCommandEncoder> e4 = (id<MTL4ComputeCommandEncoder>)ce;
+        id<MTLBuffer> arg = (__bridge id<MTLBuffer>)ab;
+        if (cs->rf.nfirst) {
+            dispatch_indirect_first_stores(e4, &cs->rf, &arg, &ao, &ag);
+            [e4 setArgumentTable:g_ct];
+            enc_c_pso(ce, ps);
+        }
         /* Only a shader that binds the driver segment (c0) reads its grid from it (+0x200); one without (e.g. fe9a8520, built-in
            thread ids only) has no segment to fill, but its dispatch still runs (it was skipped before 2026-11-03 evening). */
         if (g_ind_cs_bank_buf) {
-            [e4 copyFromBuffer:(__bridge id<MTLBuffer>)ab sourceOffset:(NSUInteger)ao toBuffer:g_ind_cs_bank_buf destinationOffset:g_ind_cs_bank_off + 0x200 size:12];
+            [e4 copyFromBuffer:arg sourceOffset:(NSUInteger)ao toBuffer:g_ind_cs_bank_buf destinationOffset:g_ind_cs_bank_off + 0x200 size:12];
             [e4 barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         }
         [e4 dispatchThreadgroupsWithIndirectBuffer:ag threadsPerThreadgroup:MTLSizeMake(tg[0], tg[1], tg[2])];
@@ -14320,8 +14411,31 @@ int mtl_probe_indirect(void) {
     mtl_sub_update(changed, (uintptr_t)mem + 256, sizeof changed);
     indirect_read((uintptr_t)mem + 256, actual, sizeof actual);
     if (memcmp(actual, changed, sizeof actual)) MDIE("indirect probe update after split stale");
+
+    // Use the argument buffer as a reset target to exercise the pre-dispatch snapshot.
+    if (!first_store_gpu_prepare()) MDIE("indirect probe could not prepare the GPU reset");
+    const nvn_refl rf = {.nfirst = 1, .first = {{0, 0, 42}}};
+    const uint64_t address = (uintptr_t)mem + 256;
+    S.ssbo[5][0] = (p_bind_buf){5, 0, address, sizeof actual};
+    for (uint32_t x = 0; x <= 1; x++) {
+        uint32_t grid[3] = {x, 2, 3};
+        mtl_sub_update(grid, address, sizeof grid);
+        upd_flush();
+        void *buffer;
+        uint64_t offset, gpu;
+        if (!mtl_gpu_addr(address, sizeof grid, &buffer, &offset, &gpu)) MDIE("indirect probe GPU address");
+        id<MTLBuffer> arg = (__bridge id<MTLBuffer>)buffer;
+        id<MTL4ComputeCommandEncoder> ce = disp_enc();
+        dispatch_indirect_first_stores(ce, &rf, &arg, &offset, &gpu);
+        if (arg == (__bridge id<MTLBuffer>)buffer) MDIE("indirect probe reused the aliased arguments");
+        indirect_read(address, actual, sizeof grid);
+        if (actual[0] != (x ? 42u : 0u) || memcmp(actual + 1, grid + 1, 8) ||
+            memcmp((const uint8_t *)arg.contents + offset, grid, sizeof grid))
+            MDIE("indirect probe GPU reset or grid snapshot mismatch for x=%u", x);
+    }
+    memset(&S.ssbo[5][0], 0, sizeof S.ssbo[5][0]);
     mtl_sub_commit(); mtl_finish(); mtl_pool_del(mem); munmap(mem, size);
-    return 13;
+    return 25;
 }
 
 void mtl_exec(const uint8_t *p) {
