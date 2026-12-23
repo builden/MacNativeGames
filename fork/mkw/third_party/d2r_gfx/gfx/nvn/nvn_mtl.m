@@ -1560,6 +1560,11 @@ static inline void enc_r_args(id<MTL4RenderCommandEncoder> e, MTLRenderStages s,
 static inline void enc_r_draw(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_DRAW,.u={p,v,n}},1); else [e drawPrimitives:p vertexStart:v vertexCount:n]; }
 static inline void enc_r_draw_instanced(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n, NSUInteger i, NSUInteger b) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INSTANCED,.u={p,v,n,i,b}},1); else [e drawPrimitives:p vertexStart:v vertexCount:n instanceCount:i baseInstance:b]; }
 static inline void enc_r_draw_indexed(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INDEXED,.u={p,n,t,gpu,len,i,(uint64_t)bv,bi}},1); else [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi]; }
+static inline void enc_r_draw_indirect_indexed(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, MTLIndexType t,
+                                               uint64_t indices, NSUInteger length, uint64_t args) {
+    if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INDIRECT_INDEXED,.u={p,t,indices,length,args}}, 1);
+    else [e drawIndexedPrimitives:p indexType:t indexBuffer:indices indexBufferLength:length indirectBuffer:args];
+}
 static inline void enc_r_store(id<MTL4RenderCommandEncoder> e, int depth, MTLStoreAction action, NSUInteger index) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_STORE,.u={(uint64_t)depth,action,index}},0); else if (depth == 1) [e setDepthStoreAction:action]; else if (depth == 2) [e setStencilStoreAction:action]; else [e setColorStoreAction:action atIndex:index]; }
 static inline id<MTL4ComputeCommandEncoder> enc_c_begin(MTLComputePassDescriptor *d) { (void)d; blit_close(); rs_sync(); pt_mark(g_cb, 'C', nil); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; if (bar_start_on()) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:bar_vis()]; [e setArgumentTable:g_ct]; return e; }
 static inline id<MTLComputeCommandEncoder> enc_c_begin_concurrent(id<MTLCommandBuffer> cb) { return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
@@ -13389,8 +13394,8 @@ frz_plain:;
             void *ab; uint64_t ao, ag;
             if (g_ind_args_gpu) ag = g_ind_args_gpu;   // a counted multi-draw's masked copy (count_draw_gpu)
             else if (!mtl_gpu_addr(g_ind_args, 20, &ab, &ao, &ag)) { RED_ONCE(90, "indirect arguments %#llx outside a memory pool", (unsigned long long)g_ind_args); return; }
-            [(id<MTL4RenderCommandEncoder>)en drawIndexedPrimitives:mp indexType:di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32 indexBuffer:gpu
-                                                   indexBufferLength:((__bridge id<MTLBuffer>)mb).length - mo indirectBuffer:ag];
+            enc_r_draw_indirect_indexed(en, mp, di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32,
+                                        gpu, ((__bridge id<MTLBuffer>)mb).length - mo, ag);
         } else
         if (di->count) enc_r_draw_indexed(en, mp, di->count, di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, gpu, ((__bridge id<MTLBuffer>)mb).length - mo,
                 di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
@@ -14292,7 +14297,7 @@ static uint64_t g_ind_gpu_draws, g_ind_readbacks, g_ind_gpu_cs;
 static int gpu_indirect_cs_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("MKW_GPU_INDIRECT_CS"); v = !e || atoi(e); MLOG("[indirect] GPU-executed compute dispatches %s", v ? "on" : "off"); } return v; }
 static int gpu_indirect_on(void) {
 #ifdef GAME_MKW
-    static int v = -1; if (v < 0) { const char *e = getenv("MKW_GPU_INDIRECT"); v = (!e || atoi(e)) && !rs_enabled(); MLOG("[indirect] GPU-executed indexed draws %s", v ? "on" : "off"); }
+    static int v = -1; if (v < 0) { const char *e = getenv("MKW_GPU_INDIRECT"); v = !e || atoi(e); MLOG("[indirect] GPU-executed indexed draws %s", v ? "on" : "off"); }
     return v;
 #else
     return 0;
@@ -17817,6 +17822,11 @@ int mtl_probe_vertex_streams(void) {
     MTLRenderPipelineDescriptor *arg_pd=[MTLRenderPipelineDescriptor new];arg_pd.vertexFunction=[arg_lib newFunctionWithName:@"va"];arg_pd.fragmentFunction=[arg_lib newFunctionWithName:@"fa"];arg_pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> arg_ps=[g_dev newRenderPipelineStateWithDescriptor:arg_pd error:&error];if(!arg_ps)MDIE("argument binding probe pipeline: %s",error.localizedDescription.UTF8String);
     id<MTLBuffer> arg_data=probe_buf(64);float arg_colors[16]={.25,0,.75,1,0,.5,0,1,.75,0,.25,1,0,.25,0,1};memcpy(arg_data.contents,arg_colors,sizeof arg_colors);
+    id<MTLBuffer> indirect = probe_buf(48);
+    const uint16_t indices[] = {2, 0, 1};
+    const uint32_t draw_args[] = {3, 1, 0, 0, 0};
+    memcpy(indirect.contents, indices, sizeof indices);
+    memcpy((uint8_t *)indirect.contents + 16, draw_args, sizeof draw_args);
     g_arg_bind_cache_negative=0;
     for(int cache_mode=0;cache_mode<2;cache_mode++) {
         atomic_store(&g_arg_bind_cache_on,cache_mode);mtl_sub_begin();mtl_exec((const uint8_t *)&end);
@@ -17830,7 +17840,8 @@ int mtl_probe_vertex_streams(void) {
                     enc_r_args(en,MTLRenderStageFragment,arg_data.gpuAddress+side*32+16,0);
                 }
                 if(g_arg_bind_sets-sets!=(cache_mode?2:4) || g_arg_bind_skips-skips!=(cache_mode?2:0))MDIE("argument binding probe stage/reset count mismatch");checked++;
-                enc_r_draw(en,MTLPrimitiveTypeTriangle,0,3);
+                enc_r_draw_indirect_indexed(en, MTLPrimitiveTypeTriangle, MTLIndexTypeUInt16, indirect.gpuAddress,
+                                            sizeof indices, indirect.gpuAddress + 16);
             }
             enc_r_end(en);
         }
@@ -17839,7 +17850,7 @@ int mtl_probe_vertex_streams(void) {
     }
     if (rs_enabled() && !g_rs_passes) MDIE("render stream probe never exercised the worker; use threshold 1");
     if (rs_enabled()) MLOG("render stream probe: %llu passes, %llu packets completed", (unsigned long long)g_rs_passes, (unsigned long long)g_rs_packets);
-    g_vertex_streams_negative=0;atomic_store(&g_vertex_streams_on,saved);atomic_store(&g_arg_bind_cache_on,saved_arg);memset(&S.vbuf,0,sizeof S.vbuf);mtl_pool_del(mem);res_remove(texture);res_remove(rb);res_remove(arg_data);free(mem);return checked;
+    g_vertex_streams_negative=0;atomic_store(&g_vertex_streams_on,saved);atomic_store(&g_arg_bind_cache_on,saved_arg);memset(&S.vbuf,0,sizeof S.vbuf);mtl_pool_del(mem);res_remove(texture);res_remove(rb);res_remove(arg_data);res_remove(indirect);free(mem);return checked;
 }
 
 #include "nvn_args_invalidation_probe.h"
