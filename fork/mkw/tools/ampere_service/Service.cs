@@ -668,6 +668,7 @@ static class ShaderService
         }
         Directory.CreateDirectory(outDir);
         var stdout = Console.Out;
+        Console.SetOut(Console.Error);   // Library diagnostics must stay off the runtime's JSON reply stream.
         string line;
         while ((line = Console.In.ReadLine()) != null)
         {

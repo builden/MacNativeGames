@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -581,7 +582,46 @@ def install_app(new, out):
     return kept
 
 
-def step_app(tree, game, out, logs, have_fonts):
+def stage_shader_seed(cache, seed, chain):
+    if not cache.is_dir():
+        raise BuildError(f'no shader cache directory: {cache}')
+    seed.mkdir(parents=True)
+    shaders = 0
+    for index in sorted(cache.glob('*.variants')):
+        if index.is_symlink() or not index.is_file() or not re.fullmatch(r'[0-9a-f]{64}', index.stem):
+            continue
+        rows = json.loads(index.read_text())
+        if not isinstance(rows, list):
+            raise BuildError(f'{index}: expected a shader variant list')
+        accepted = []
+        for row in rows:
+            variant = row.get('variant') if isinstance(row, dict) else None
+            if not isinstance(variant, str) or not re.fullmatch(index.stem + r'-[0-9a-f]{12}', variant):
+                raise BuildError(f'{index}: invalid shader variant name')
+            msl = cache / f'{variant}_b.metal'
+            refl = cache / f'{variant}_b.json'
+            if any(path.is_symlink() or not path.is_file() for path in (msl, refl)):
+                continue
+            for path in (msl, refl):
+                clone(path, seed / path.name)
+            meta = json.loads((seed / refl.name).read_text())
+            if not isinstance(meta, dict) or (meta.get('chain'), meta.get('key'), meta.get('route')) != (chain, f'{variant}_b', 'B'):
+                raise BuildError(f'{refl}: shader was built for a different chain or variant')
+            accepted.append(row)
+        if accepted:
+            (seed / index.name).write_text(json.dumps(accepted) + '\n')
+            shaders += 1
+    if not shaders:
+        raise BuildError(f'{cache}: no complete shader variants for {chain}')
+    collected = cache / 'pso_collected.tsv'
+    if collected.is_file() and not collected.is_symlink():
+        clone(collected, seed / 'pso_manifest.tsv')
+    files = {path.name: sha256(path) for path in sorted(seed.iterdir())}
+    (seed / 'seed-manifest.json').write_text(json.dumps(dict(schema=1, chain=chain, shaders=shaders, files=files)) + '\n')
+    say(f'5. app: prepared startup cache with {shaders} shaders')
+
+
+def step_app(tree, game, out, logs, have_fonts, shader_cache=None):
     tmp = out.with_name(out.name + '.partial')
     if tmp.exists():
         remove_tree(tmp)
@@ -595,6 +635,9 @@ def step_app(tree, game, out, logs, have_fonts):
         clone(tree / rel, res / rel)
     for d in ('build/dmsh_xlate', 'build/shader-service'):   # self-contained .NET publishes (make shader-tools)
         copy_tree(tree / d, res / d)
+    if shader_cache:
+        record = json.loads((tree / 'build/shader-tools.json').read_text())
+        stage_shader_seed(shader_cache, res / 'build/shader-seed', record['chain'])
     if have_fonts:
         copy_tree(tree / 'extracted/firmware/shared-fonts', res / 'extracted/firmware/shared-fonts')
     bundle = data_bundle(tree, game, logs)   # after the copies above: signing it is slow
@@ -645,6 +688,7 @@ def main(argv):
                     help='RomFS storage for --dump: read files directly (default), or pack one image')
     ap.add_argument('--work', type=Path, help='work folder (default: MKW_build next to the game file)')
     ap.add_argument('--out', type=Path, help='the app to write (default: next to the game file)')
+    ap.add_argument('--shader-cache', type=Path, help='seed the app with a local MKW shader cache from the same translation chain')
     ap.add_argument('--keys', type=Path, help='prod.keys: only needed with --firmware')
     fonts = ap.add_mutually_exclusive_group()
     fonts.add_argument('--firmware', type=Path, help='optional: an unpacked firmware NCA folder with the six system fonts')
@@ -690,15 +734,15 @@ def main(argv):
                             shared_fonts=a.shared_fonts and a.shared_fonts.expanduser().resolve())
     step_binary(tree, logs, have_fonts)
     say(f'5. app: assembling {out}')
-    step_app(tree, game, out, logs, have_fonts)
+    step_app(tree, game, out, logs, have_fonts, a.shader_cache and a.shader_cache.expanduser().resolve())
     run([LSREGISTER, '-f', out], logs / 'register-app.log')
     say('5. app: macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
     r = subprocess.run([out / f'Contents/MacOS/{EXECUTABLE}', '--check'], capture_output=True, text=True, timeout=1800)
     if r.returncode:
         raise BuildError(f'the app does not start: {(r.stdout + r.stderr).strip()}')
     say(f'done in {(time.time() - t0) / 60:.0f} min: {out}')
-    say('Open it from Finder. The first start verifies all game data. There is no startup shader set yet: each '
-        'shader is translated the first time the game uses it (a short stutter) and cached for later starts. Saves, the '
+    say('Open it from Finder. The first start verifies all game data. Shaders outside the startup cache are '
+        'translated on first use and cached for later starts. Saves, the '
         f'shader cache and the log go to ~/Library/Application Support/MacNativeGames/{DATA_FOLDER} and '
         '~/Library/Logs/MacNativeGames/mkw.log.')
 

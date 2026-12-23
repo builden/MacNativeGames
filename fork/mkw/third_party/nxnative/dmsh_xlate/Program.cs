@@ -22,7 +22,9 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-static class SwshXlate
+namespace MkwShaderTranslation;
+
+public static class SwshXlate
 {
     // NVN's handle tables in c[2], byte offsets, 8 bytes per slot (one layout in every game, see dm/gfx/tools/dmsh_build.py): combined textures 0x20 + 8 r, images 0x120 + 8 r (8 slots),
     // separate textures 0x168 + 8 r (slot 128 + r), separate samplers 0x568 + 8 r
@@ -164,7 +166,13 @@ static class SwshXlate
             Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(ms.ToArray()))[..16].ToLowerInvariant());
             return 0;
         }
-        var jobs = JsonNode.Parse(File.ReadAllText(args[0])).AsArray(); string outDir = args[1]; Directory.CreateDirectory(outDir);
+        var jobs = JsonNode.Parse(File.ReadAllText(args[0])).AsArray();
+        return TranslateJobs(jobs, args[1], Console.Error, Console.Out);
+    }
+
+    public static int TranslateJobs(JsonArray jobs, string outDir, TextWriter errors, TextWriter summary = null)
+    {
+        Directory.CreateDirectory(outDir);
         int ok = 0, bad = 0;
         foreach (JsonObject job in jobs)
         {
@@ -222,9 +230,9 @@ static class SwshXlate
                 File.WriteAllText(Path.Combine(outDir, key + ".res.json"), res.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
                 ok++;
             }
-            catch (Exception e) { bad++; Console.Error.WriteLine($"[RED] {key}: {e.GetType().Name}: {e.Message.Split('\n')[0]}"); if (Environment.GetEnvironmentVariable("DMSH_STACK") != null) Console.Error.WriteLine(e.StackTrace); }
+            catch (Exception e) { bad++; errors.WriteLine($"[RED] {key}: {e.GetType().Name}: {e.Message.Split('\n')[0]}"); if (Environment.GetEnvironmentVariable("DMSH_STACK") != null) errors.WriteLine(e.StackTrace); }
         }
-        Console.WriteLine($"translated: {ok} ok, {bad} failed");
+        summary?.WriteLine($"translated: {ok} ok, {bad} failed");
         return bad == 0 ? 0 : 1;
     }
 }
