@@ -125,6 +125,14 @@ def tools_current(build, fingerprint):
         return False
 
 
+def cache_chain(record):
+    aliases = json.loads((GAME_DIR / 'shader-cache-compat.json').read_text())
+    alias = aliases.get(record['source_sha256'])
+    if alias and record['outputs']['spirv-cross/spirv-cross'] == alias['spirv_cross_sha256']:
+        return alias['chain']
+    return 'mkw-sm86-' + hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--force', action='store_true', help='rebuild all three tools')
@@ -144,10 +152,10 @@ def main():
     publish(3, GAME_DIR / 'tools/ampere_service/ampere_service.csproj', build / 'shader-service', 'ampere_service', logs)
     outputs = output_fingerprints(build)
     record = dict(source_sha256=fingerprint, outputs=outputs)
+    record['chain'] = cache_chain(record)
     (build / 'shader-tools.json').write_text(json.dumps(record, indent=2) + '\n')
-    chain = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()[:16]
     header = build / 'mkw_shader_chain.h'
-    contents = f'#define DMSH_CHAIN "mkw-sm86-{chain}"\n'
+    contents = f'#define DMSH_CHAIN "{record["chain"]}"\n'
     if not header.exists() or header.read_text() != contents:
         header.write_text(contents)
     say('shader tools ready: build/spirv-cross/spirv-cross, build/dmsh_xlate/dmsh_xlate, build/shader-service/ampere_service')

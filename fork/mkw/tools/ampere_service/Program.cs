@@ -8,9 +8,10 @@ using System.Text.Json.Nodes;
 static class SwshXlate
 {
     static int Main(string[] args) => ShaderService.Run(args);
+    static readonly bool UseFrontendProcess = Environment.GetEnvironmentVariable("MKW_XLATE_FRONTEND") == "process";
+
     public static string Translate(JsonObject job, string output)
     {
-        string executable = ShaderService.Xlate;   // build/dmsh_xlate/dmsh_xlate (third_party/nxnative)
         if ((string)job["arch"] != "sm86") return "Ampere service requires arch sm86";
         if ((string)job["stage"] == "cs" && job["nvn2_cs"] is JsonArray layout && layout.Count == 5)
         {
@@ -63,8 +64,16 @@ static class SwshXlate
             }
         }
         string path = Path.Combine(output, (string)job["key"] + ".job.json");
-        File.WriteAllText(path, new JsonArray(job.DeepClone()).ToJsonString());
-        var start = new ProcessStartInfo(executable) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        var jobs = new JsonArray(job.DeepClone());
+        File.WriteAllText(path, jobs.ToJsonString());
+        if (!UseFrontendProcess)
+        {
+            using var errors = new StringWriter();
+            int status = MkwShaderTranslation.SwshXlate.TranslateJobs(jobs, output, errors);
+            return status == 0 ? null : errors.ToString();
+        }
+
+        var start = new ProcessStartInfo(ShaderService.Xlate) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         start.ArgumentList.Add(path); start.ArgumentList.Add(output);
         using var process = Process.Start(start);
         var stdout = process.StandardOutput.ReadToEndAsync(); var stderr = process.StandardError.ReadToEndAsync();

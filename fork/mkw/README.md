@@ -25,6 +25,10 @@ hash is a local content fingerprint, not proof of the original image.
 
 With `--game`, the input is an NSP of the 1.0.0 game dumped from your own console and decrypted with your own keys (decrypted NCA headers and sections), the form `scripts/extract_mkw.py` reads; `assets/expected-v1.0.0.json` pins its hashes. This path reads the 23 GB RomFS in place inside the NSP. Directly reading an encrypted XCI during the build is not supported yet. With `--dump`, the app bundles APFS clones of the indexed RomFS files instead. The app data bundle is signed once, and each step is skipped when its verified output is already there, so a stopped build can be restarted. It needs Python 3.14, Xcode command line tools and network access for the first build, which fetches opus, libvpx and the .NET 10 SDK (for the shader translator, built once) at pinned versions (`tools/deps`; no Homebrew). System fonts are optional (`--shared-fonts DIR`, or `--firmware DIR --keys prod.keys`): the game uses its own. Saves, the shader cache and the log go to `~/Library/Application Support/MacNativeGames/MKW` and `~/Library/Logs/MacNativeGames/mkw.log`.
 
+Pass `--shader-cache DIR` to seed a new app with translated shaders and pipeline descriptions collected by a local MKW run. Use the `rt-mkw-sm86-…` subfolder inside `shader-cache` for the same translation chain. The app prewarms these shaders when it starts and collects missing variants during play.
+
+The Ampere service calls the shader frontend in-process, reusing the same .NET runtime between requests. Use `MKW_XLATE_FRONTEND=process` to measure the standalone frontend on the same build. `shader-cache-compat.json` records byte-verified cache compatibility for exact source and SPIRV-Cross builds, independently of the tool build's input and output fingerprints.
+
 ## Memory safety
 
 Mario Kart World needs an Apple silicon Mac with **16 GB of memory or more**; on less, the runtime stops at its first GPU submission with a message.
