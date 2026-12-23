@@ -6765,21 +6765,26 @@ static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void
     void *t = tex_by_id_p(tid); if (out) *out = t; return t ? ((__bridge id<MTLTexture>)t).gpuResourceID._impl : 0;
 }
 /* Metal makes swizzled sampling views read-only, even when their storage is writable.
-   Image operations use the same format/subresources with identity component mapping.
-   Resolve the sampling descriptor first so its validation and lifetime rules still apply. */
-static uint64_t image_fast_rid(int tid, void **out) { // caller holds g_rmu
+   Image views need identity swizzle and a matching 2D/array type or Metal drops the stores (nxnative 32335650). */
+static uint64_t image_fast_rid(int tid, MTLTextureType want, void **out) { // caller holds g_rmu
     void *sample_ptr = NULL; uint64_t rid = tex_fast_rid(tid, &sample_ptr);
     id<MTLTexture> sample = (__bridge id<MTLTexture>)sample_ptr;
-    if (!sample || swizzle_eq(sample.swizzle, MTLTextureSwizzleChannelsDefault)) { if (out) *out = sample_ptr; return rid; }
+    if (!sample) { if (out) *out = NULL; return 0; }
+    MTLTextureType have = treg_view_type(tid, sample);
+    if (!((have == MTLTextureType2DArray && want == MTLTextureType2D) ||
+          (have == MTLTextureType2D && want == MTLTextureType2DArray))) want = have;
+    if (have == want && swizzle_eq(sample.swizzle, MTLTextureSwizzleChannelsDefault)) { if (out) *out = sample_ptr; return rid; }
     treg_t *r = &g_treg[tid];
-    if (!r->image_view) {
+    id<MTLTexture> cached = (__bridge id<MTLTexture>)r->image_view;
+    if (!cached || cached.textureType != want) {
         id<MTLTexture> base = sample; NSUInteger level = 0, slice = 0;
         while (base.parentTexture) { level += base.parentRelativeLevel; slice += base.parentRelativeSlice; base = base.parentTexture; }
         if (!(base.usage & MTLTextureUsageShaderWrite)) { if (out) *out = sample_ptr; return rid; }
-        NSUInteger slices = sample.textureType == MTLTextureType3D ? 1 : sample.arrayLength * (sample.textureType == MTLTextureTypeCube || sample.textureType == MTLTextureTypeCubeArray ? 6 : 1);
-        id<MTLTexture> image = [base newTextureViewWithPixelFormat:sample.pixelFormat textureType:sample.textureType
+        NSUInteger slices = want == MTLTextureType2D || want == MTLTextureType3D ? 1 : sample.arrayLength * (want == MTLTextureTypeCube || want == MTLTextureTypeCubeArray ? 6 : 1);
+        id<MTLTexture> image = [base newTextureViewWithPixelFormat:sample.pixelFormat textureType:want
             levels:NSMakeRange(level, sample.mipmapLevelCount) slices:NSMakeRange(slice, slices)];
         if (!image) { if (out) *out = NULL; return 0; }
+        if (cached) { defer_obj_unref(cached); CFRelease(r->image_view); }
         /* No residency entry of its own: a view shares its root texture's allocation, which is resident. Registering it
            (released later with defer_obj_unref, which leaves residency alone) kept every view and its parent alive: 5041
            views and 2.9 GB in MKW's first 40 seconds. */
@@ -9762,7 +9767,7 @@ static int encode_args(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, in
             USE(t, MTLResourceUsageRead);
         } else if (b->kind == NVN_RB_IMG) {   // 可写贴图：NVN 图像槽 r（BindImages）↔ D3D u_r | Writable texture: NVN image slot r (BindImages) ↔ D3D u_r
             int tid = reg < 32 ? (int)(S.img[nvn_stage][reg] & 0xfffff) : 0;
-            void *tv = NULL; uint64_t trid = tid ? image_fast_rid(tid, &tv) : 0; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+            void *tv = NULL; uint64_t trid = tid ? image_fast_rid(tid, (MTLTextureType)b->dtt, &tv) : 0; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
             if (passdump()) PD("W %llu st%d reg%d tid=%d %s ser=%llu", g_stat_pass, nvn_stage, reg, tid, t ? "实" : "哑", t && tid < g_ntreg ? g_treg[tid].t.serial : 0ull);
             if (t && !(t.usage & MTLTextureUsageShaderWrite)) { RED_ONCE(32, "image texture %d lacks writable usage: stage=%d slot=%d usage=%#lx pixel=%lu NVN flags=%#x format=%#x view-format=%#x", tid, nvn_stage, reg, (unsigned long)t.usage, (unsigned long)t.pixelFormat, tid < g_ntreg ? g_treg[tid].t.d.flags : 0, tid < g_ntreg ? g_treg[tid].t.d.format : 0, tid < g_ntreg && g_treg[tid].has_v && g_treg[tid].v.set_format ? g_treg[tid].v.format : 0); t = nil; }
             if (!t) { t = dummy_img(b->dtt, b->dpf); trid = g_dummy_img_rid[b->dtt & 7][b->dpf & 3]; }   // 未绑：D3D 语义写入丢弃——写进专用哑贴图，不污染读出 0 的那套 | Unbound: D3D semantics discard the write - write into a dedicated dummy texture so the set that reads 0 is not polluted
@@ -16782,23 +16787,26 @@ int mtl_probe_mesh(void) {
     stor_drop_range((uintptr_t)mem,(uintptr_t)mem+4096); defer_obj_release(rb); free(mem);
     return checked;
 }
-static int probe_image_swizzle(void) {
-    const NSUInteger W = 8; int checked = 0;
+static int probe_image_view(int array_view) {
+    const NSUInteger W = 8, levels = array_view ? 3 : 2, bpp = array_view ? 1 : 4; int checked = 0;
     void *mem = calloc(1, 4096); tex_t t = {0}; t.serial = 0xfffff980; t.mem = mem; t.L.size = 4096;
-    t.d.width = t.d.height = W; t.d.depth = 2; t.d.levels = 2; t.d.target = 4;
-    t.d.format = 0x11; t.d.flags = NVN_TEXTURE_FLAGS_IMAGE; // RG16F supplies a sampling RG01 swizzle.
+    t.d.width = t.d.height = W; t.d.depth = 2; t.d.levels = levels; t.d.target = 4;
+    t.d.format = array_view ? 0x01 : 0x11; t.d.flags = NVN_TEXTURE_FLAGS_IMAGE;
     view_t view = {0}; view.set_levels = view.set_layers = view.set_target = 1;
-    view.base_level = 1; view.nlevels = 1; view.min_layer = 1; view.nlayers = 1; view.target = 1;
+    view.base_level = 1; view.nlevels = 1; view.min_layer = 1; view.nlayers = 1; view.target = array_view ? 4 : 1;
     mtl_reg_tex(1, &t, &view);
     op_hdr end = {OP_END, 8}; mtl_sub_begin(); mtl_exec((const uint8_t *)&end);
     id<MTLTexture> base = tex_mtl(&t);
     id<MTLBuffer> zeros = probe_buf(4096); memset(zeros.contents, 0, 4096);
-    for (NSUInteger layer = 0; layer < 2; layer++) for (NSUInteger level = 0; level < 2; level++) {
+    for (NSUInteger layer = 0; layer < 2; layer++) for (NSUInteger level = 0; level < levels; level++) {
         NSUInteger w = W >> level;
-        enc_b_copy_buffer_texture(blit(), zeros, 0, w * 4, w * w * 4, MTLSizeMake(w, w, 1), base, layer, level, MTLOriginMake(0, 0, 0));
+        enc_b_copy_buffer_texture(blit(), zeros, 0, w * bpp, w * w * bpp, MTLSizeMake(w, w, 1), base, layer, level, MTLOriginMake(0, 0, 0));
     }
     registry_lock(); id<MTLTexture> sample = tex_by_id(1); registry_unlock();
-    if (!sample || (sample.usage & MTLTextureUsageShaderWrite) || !(base.usage & MTLTextureUsageShaderWrite)) MDIE("image-view probe did not reproduce read-only sampling view"); checked++;
+    if (!sample || !(base.usage & MTLTextureUsageShaderWrite) ||
+        (array_view ? sample.textureType != MTLTextureType2DArray : (sample.usage & MTLTextureUsageShaderWrite)))
+        MDIE("image-view probe did not reproduce the sampling view");
+    checked++;
     static const char *msl = "#include <metal_stdlib>\nusing namespace metal;\n"
         "struct Args { texture2d<half, access::write> image [[id(0)]]; };\n"
         "kernel void main0(constant Args &a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) { a.image.write(half4(0.25h, 0.5h, 0.0h, 1.0h), p); }\n";
@@ -16811,23 +16819,39 @@ static int probe_image_swizzle(void) {
     cs->rf.b[0].dtt = MTLTextureType2D; cs->rf.tg[0] = cs->rf.tg[1] = cs->rf.tg[2] = 1;
     NvProg *pr = [NvProg new]; pr->sh[5] = cs; prog_t p = {0}; p.serial = 0xfffff981; serial_put(p.serial, pr);
     const prog_t *saved = S.prog; S.prog = &p; S.img[5][0] = 1;
-    p_dispatch dp = {4, 4, 1, 0}; dispatch(&dp); S.prog = saved; S.img[5][0] = 0;
-    registry_lock(); void *ip = NULL; uint64_t ir = image_fast_rid(1, &ip); void *again = NULL;
-    if (!ir || image_fast_rid(1, &again) != ir || again != ip || !((__bridge id<MTLTexture>)ip).usage) MDIE("image-view cache invalid"); checked++;
+    for (NSUInteger level = 1; level < levels; level++) {
+        view.base_level = level; mtl_reg_tex(1, &t, &view);
+        p_dispatch dp = {W >> level, W >> level, 1, 0}; dispatch(&dp);
+    }
+    S.prog = saved; S.img[5][0] = 0;
+    registry_lock(); void *ip = NULL; uint64_t ir = image_fast_rid(1, MTLTextureType2D, &ip); void *again = NULL;
+    if (!ir || image_fast_rid(1, MTLTextureType2D, &again) != ir || again != ip ||
+        ((__bridge id<MTLTexture>)ip).textureType != MTLTextureType2D) MDIE("image-view cache invalid");
+    checked++;
+    if (!array_view) {
+        void *ap = NULL;
+        if (!image_fast_rid(1, MTLTextureType2DArray, &ap) || ap == ip ||
+            ((__bridge id<MTLTexture>)ap).textureType != MTLTextureType2DArray) MDIE("image-view cache reused the wrong type");
+        checked++;
+    }
     registry_unlock();
     id<MTLBuffer> rb = probe_buf(4096); size_t off = 0;
-    for (NSUInteger layer = 0; layer < 2; layer++) for (NSUInteger level = 0; level < 2; level++) {
+    for (NSUInteger layer = 0; layer < 2; layer++) for (NSUInteger level = 0; level < levels; level++) {
         NSUInteger w = W >> level;
-        enc_b_copy_texture_buffer(blit(), base, layer, level, MTLOriginMake(0, 0, 0), MTLSizeMake(w, w, 1), rb, off, w * 4, w * w * 4); off += w * w * 4;
+        enc_b_copy_texture_buffer(blit(), base, layer, level, MTLOriginMake(0, 0, 0), MTLSizeMake(w, w, 1), rb, off, w * bpp, w * w * bpp); off += w * w * bpp;
     }
     mtl_sub_commit(); mtl_finish(); off = 0;
-    for (NSUInteger layer = 0; layer < 2; layer++) for (NSUInteger level = 0; level < 2; level++) {
-        NSUInteger n = (W >> level) * (W >> level); const uint16_t *got = (const uint16_t *)((const uint8_t *)rb.contents + off);
-        for (NSUInteger i = 0; i < n * 2; i++) {
-            uint16_t want = layer == 1 && level == 1 ? (i % 2 ? 0x3800 : 0x3400) : 0;
-            if (got[i] != want) MDIE("image-view probe layer%lu mip%lu component%lu: %#x != %#x", layer, level, i, got[i], want); checked++;
+    for (NSUInteger layer = 0; layer < 2; layer++) for (NSUInteger level = 0; level < levels; level++) {
+        NSUInteger n = (W >> level) * (W >> level), components = array_view ? 1 : 2;
+        const uint8_t *got = (const uint8_t *)rb.contents + off;
+        for (NSUInteger i = 0; i < n * components; i++) {
+            uint16_t written = array_view ? 0x40 : i % 2 ? 0x3800 : 0x3400;
+            uint16_t want = layer == 1 && level > 0 ? written : 0;
+            uint16_t value = array_view ? got[i] : ((const uint16_t *)got)[i];
+            if (value != want) MDIE("image-view probe layer%lu mip%lu component%lu: %#x != %#x", layer, level, i, value, want);
+            checked++;
         }
-        off += n * 4;
+        off += n * bpp;
     }
     view.base_level = view.min_layer = 0; mtl_reg_tex(1, &t, &view);
     if (g_treg[1].image_view || g_treg[1].image_rid) MDIE("image-view survived descriptor replacement"); checked++;
@@ -16836,7 +16860,7 @@ static int probe_image_swizzle(void) {
     return checked;
 }
 int mtl_probe_storage_view(void) {
-    mtl_init(); const NSUInteger W=16,H=16;int checked=probe_image_swizzle();
+    mtl_init(); const NSUInteger W=16,H=16;int checked=probe_image_view(0); checked += probe_image_view(1);
     for(int test=0;test<6;test++) {
         int mode=test%2,kind=test/2,stage=test%2,reg=kind==2?31:127;
         NvProg *pr=[NvProg new];NvShader *sh=[NvShader new];pr->sh[stage]=sh;
