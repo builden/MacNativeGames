@@ -115,6 +115,20 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         }
         NSArray *tg = j[@"threadgroup_size"];
         if ([tg isKindOfClass:[NSArray class]] && tg.count == 3) for (int i = 0; i < 3; i++) o->tg[i] = (uint16_t)[tg[i] intValue];
+        id stores = j[@"first_store"];
+        if (stores) {
+            if (![stores isKindOfClass:[NSArray class]] || [stores count] > NVN_REFL_MAX_FIRST_STORES || ![j[@"stage"] isEqual:@"cs"])
+                FAIL("invalid first_store list");
+            for (id item in stores) {
+                if (![item isKindOfClass:[NSDictionary class]]) FAIL("invalid first_store entry");
+                NSNumber *reg = item[@"reg"], *word = item[@"word"], *value = item[@"value"];
+                if (![reg isKindOfClass:[NSNumber class]] || ![word isKindOfClass:[NSNumber class]] || ![value isKindOfClass:[NSNumber class]] ||
+                    reg.unsignedLongLongValue >= 16 || word.unsignedLongLongValue > UINT32_MAX || value.unsignedLongLongValue > UINT32_MAX ||
+                    reg.doubleValue != reg.unsignedIntValue || word.doubleValue != word.unsignedIntValue || value.doubleValue != value.unsignedIntValue)
+                    FAIL("invalid first_store operands");
+                o->first[o->nfirst++] = (typeof(o->first[0])){reg.unsignedShortValue, word.unsignedIntValue, value.unsignedIntValue};
+            }
+        }
         return 0;
     }
     #undef FAIL

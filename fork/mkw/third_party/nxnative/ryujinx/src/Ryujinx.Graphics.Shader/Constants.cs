@@ -10,5 +10,8 @@ namespace Ryujinx.Graphics.Shader
         public const int NvnBaseVertexByteOffset = 0x640;
         public const int NvnBaseInstanceByteOffset = 0x644;
         public const int NvnDrawIndexByteOffset = 0x648;
+        public const int NxComputeStorageBase = 0x310;
+        public const int NxComputeStorageStride = 16;
+        public const int NxComputeStorageSlots = 16;
     }
 }

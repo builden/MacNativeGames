@@ -566,6 +566,8 @@ static class ShaderService
             ["vertex_inputs"] = vertexInputs, ["raster"] = new JsonObject(), ["deps"] = deps, ["softfloat64"] = softfloat64,
             ["compare_slots"] = new JsonArray(compareSlots.Select(s => (JsonNode)s).ToArray()),
         };
+        if (res["first_store"] is JsonArray firstStores)
+            refl["first_store"] = firstStores.DeepClone();
         string tmp = Path.Combine(outDir, variant + "_b.json.tmp");
         File.WriteAllText(tmp, PyJson(refl, 1, false));
         File.Move(tmp, Path.Combine(outDir, variant + "_b.json"), true);

@@ -341,9 +341,14 @@ namespace Ryujinx.Graphics.Shader.Translation
                 _ => 1
             };
 
+            BufferDescriptor[] sBuffers = resourceManager.GetStorageBufferDescriptors();
+            ShaderFirstStore[] firstStores = Options.Flags.HasFlag(TranslationFlags.MetalFirstStore)
+                ? FirstStoreHoist.Extract(sInfo, definitions, sBuffers)
+                : Array.Empty<ShaderFirstStore>();
+
             ShaderProgramInfo info = new ShaderProgramInfo(
                 resourceManager.GetConstantBufferDescriptors(),
-                resourceManager.GetStorageBufferDescriptors(),
+                sBuffers,
                 resourceManager.GetTextureDescriptors(),
                 resourceManager.GetImageDescriptors(),
                 originalDefinitions.Stage,
@@ -355,7 +360,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 usedFeatures.HasFlag(FeatureFlags.DrawParameters),
                 usedFeatures.HasFlag(FeatureFlags.RtLayer),
                 clipDistancesWritten,
-                originalDefinitions.OmapTargets);
+                originalDefinitions.OmapTargets,
+                firstStores);
 
             HostCapabilities hostCapabilities = new HostCapabilities(
                 GpuAccessor.QueryHostReducedPrecision(),

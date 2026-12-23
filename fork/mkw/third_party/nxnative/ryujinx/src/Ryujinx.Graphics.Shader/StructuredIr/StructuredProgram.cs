@@ -146,6 +146,10 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     }
                     else
                     {
+                        if (source is AstOperand output)
+                        {
+                            output.AddressTaken = true;
+                        }
                         sources[index] = source;
                     }
                 }

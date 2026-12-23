@@ -3,6 +3,8 @@ using System.Collections.ObjectModel;
 
 namespace Ryujinx.Graphics.Shader
 {
+    public readonly record struct ShaderFirstStore(int Reg, int Word, uint Value);
+
     public class ShaderProgramInfo
     {
         public ReadOnlyCollection<BufferDescriptor> CBuffers { get; }
@@ -20,6 +22,7 @@ namespace Ryujinx.Graphics.Shader
         public bool UsesRtLayer { get; }
         public byte ClipDistancesWritten { get; }
         public int FragmentOutputMap { get; }
+        public ReadOnlyCollection<ShaderFirstStore> FirstStores { get; }
 
         public ShaderProgramInfo(
             BufferDescriptor[] cBuffers,
@@ -35,7 +38,8 @@ namespace Ryujinx.Graphics.Shader
             bool usesDrawParameters,
             bool usesRtLayer,
             byte clipDistancesWritten,
-            int fragmentOutputMap)
+            int fragmentOutputMap,
+            ShaderFirstStore[] firstStores)
         {
             CBuffers = Array.AsReadOnly(cBuffers);
             SBuffers = Array.AsReadOnly(sBuffers);
@@ -52,6 +56,7 @@ namespace Ryujinx.Graphics.Shader
             UsesRtLayer = usesRtLayer;
             ClipDistancesWritten = clipDistancesWritten;
             FragmentOutputMap = fragmentOutputMap;
+            FirstStores = Array.AsReadOnly(firstStores);
         }
     }
 }
