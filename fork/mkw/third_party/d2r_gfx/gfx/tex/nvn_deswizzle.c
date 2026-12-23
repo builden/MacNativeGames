@@ -70,13 +70,24 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
     if (pitch < row_bytes) return -1;
     bl += base;
+    // A GOB's column offsets are independent of the row. Calculate the row address once.
+    const uint32_t columns[] = {0, gob_off(16, 0), gob_off(32, 0), gob_off(48, 0)};
+    const uint64_t block_bytes = 512ull << (th + td);
+    const uint32_t laid = nvn_tex_level_gobs(d, level) * 64;
+    const uint32_t full = row_bytes / 16, tail = row_bytes % 16;
     for (uint32_t z = 0; z < slices; z++)
         for (uint32_t y = 0; y < rows; y++) {
             uint8_t *row = lin + ((size_t)z * rows + y) * pitch;
-            for (uint32_t x = 0; x < row_bytes; x += 16) {             // 16 字节一段：GOB 内 16 字节连续，且整除所有块宽 | 16-byte segments: 16 bytes are contiguous within a GOB, and 16 divides all block widths
-                uint32_t n = row_bytes - x < 16 ? row_bytes - x : 16;
-                uint8_t *p = bl + nvn_bl_offset(x, y, z, nvn_tex_level_gobs(d, level) * 64, rows, th, td);
-                if (to_linear) memcpy(row + x, p, n); else memcpy(p, row + x, n);
+            uint8_t *blocks = bl + nvn_bl_offset(0, y, z, laid, rows, th, td);
+            for (uint32_t j = 0; j < full; j++) {
+                uint8_t *p = blocks + (j >> 2) * block_bytes + columns[j & 3];
+                if (to_linear) memcpy(row + j * 16, p, 16);
+                else memcpy(p, row + j * 16, 16);
+            }
+            if (tail) {
+                uint8_t *p = blocks + (full >> 2) * block_bytes + columns[full & 3];
+                if (to_linear) memcpy(row + full * 16, p, tail);
+                else memcpy(p, row + full * 16, tail);
             }
         }
     return 0;
