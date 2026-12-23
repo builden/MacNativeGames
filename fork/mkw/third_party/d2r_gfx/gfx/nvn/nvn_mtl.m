@@ -1059,7 +1059,7 @@ int mtl_gpu_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off, uint64_
 // ---------- 提交 ----------
 // ---------- Submission ----------
 static void defer_reset(void); static void defer_fallback(void);
-typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void *vis; int qlog; float sph[4]; } post_op;   // vis：kind 3 的可见性槽表 | vis: the visibility slot table for kind 3; qlog / sph: "querylog" diagnostic
+typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void *vis; int qlog; float sph[4]; unsigned segment; } post_op;   // vis：kind 3 的可见性槽表 | vis: the visibility slot table for kind 3; qlog / sph: "querylog" diagnostic
 static _Atomic int g_occl_vis; static _Atomic long g_ql_until = -1;   // TOTK occlusion diagnostics (see dm_gfx_querylog_next)
 void dm_gfx_querylog_next(long n); void dm_gfx_passdump_next(long n); void dm_gfx_texdump_next(const char *path);
 // ---------- 遮挡查询（NVN_COUNTER_TYPE_SAMPLES_PASSED）----------
@@ -2144,7 +2144,7 @@ static void post(post_op o) {
     g_post[g_npost++] = o;
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { post((post_op){1, val, mode, v, 0, 0, NULL}); }
-void mtl_sub_counter(uint64_t addr, uint32_t type) { post((post_op){2, NULL, 0, 0, addr, type, NULL}); }
+void mtl_sub_counter(uint64_t addr, uint32_t type) { post((post_op){.kind = 2, .addr = addr, .type = type, .segment = (unsigned)g_sub_chunks}); }
 // ---------- TOTK: conditional rendering evaluated in GPU order ----------
 // Counter reports replayed earlier in GPU order whose memory write has not happened yet (it happens in the completion
 // handler of their submit) are kept in a ring with the value they will write: 0 for timestamp / unimplemented types,
@@ -2201,7 +2201,57 @@ void mtl_counter_stats(uint64_t rep[32], uint64_t rst[32]) { memcpy(rep, g_cnt_r
    (main+0x8f6bec). CLOCK_MONOTONIC counts sleep while mach_absolute_time does not: the reported GPU end was later than the
    frame start by the machine's whole sleep time since boot (24 days on the Mac, 20 on the iPhone), so the game sat at
    interval 3 (20 frames) everywhere once the device had slept. */
-static uint64_t gpu_ticks(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); __uint128_t ns = (__uint128_t)mach_absolute_time() * tb.numer / tb.denom; return (uint64_t)(ns * 12 / 625); }
+static uint64_t gpu_ticks(void) {
+    uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#ifdef GAME_MKW
+    return ns;  // NVN2 reports store raw nanoseconds (nxnative d6bb5894).
+#else
+    return (uint64_t)((__uint128_t)ns * 12 / 625);
+#endif
+}
+
+#ifdef GAME_MKW
+enum { REPORT_SEGMENTS_MAX = 1024 };
+typedef struct { uint64_t start; _Atomic uint64_t end; } report_feedback;
+typedef struct { uint64_t start, end; } report_segment;
+static NSMutableData *g_report_feedback;
+static int report_segment_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *s = getenv("DM_NVN_GPU_TS");
+        mode = s && !strcmp(s, "submission") ? 0 : s && !strcmp(s, "segment_gaps") ? 2 : 1;
+        MLOG("[mkw] NVN2 timestamp reports: %s", mode == 1 ? "GPU segments, idle gaps excluded" :
+             mode == 2 ? "GPU segments, idle gaps included" : "CPU submission completion");
+    }
+    return mode;
+}
+static report_segment report_gpu_times(id<MTL4CommitFeedback> f) {
+    double start = f.GPUStartTime, end = f.GPUEndTime;
+    if (!f || f.error || !(start > 0 && end >= start && end <= (double)gpu_ticks() / 1e9 + .001))
+        return (report_segment){0};
+    return (report_segment){(uint64_t)(start * 1e9), (uint64_t)(end * 1e9)};
+}
+/* Keep reports on the guest uptime clock. Subtract only gaps between adjacent
+   command buffers with valid feedback from this submission (nxnative 3304d6a0). */
+static void report_compact_segments(report_segment *segments, unsigned n, int exclude_gaps, uint64_t fallback) {
+    uint64_t idle = 0, prev_end = 0, previous = 0;
+    for (unsigned i = 0; i < n; i++) {
+        report_segment *s = &segments[i];
+        if (!s->start) { prev_end = 0; continue; }
+        if (exclude_gaps && prev_end && s->start > prev_end) idle += s->start - prev_end;
+        prev_end = s->end;
+        s->start = MAX(s->start > idle ? s->start - idle : 0, previous);
+        s->end = MAX(s->end > idle ? s->end - idle : 0, s->start);
+        previous = s->end;
+    }
+    previous = fallback;
+    for (unsigned i = 0; i < n; i++) if (segments[i].start) { previous = segments[i].start; break; }
+    for (unsigned i = 0; i < n; i++) {
+        if (!segments[i].start) segments[i] = (report_segment){previous, previous};
+        previous = segments[i].end;
+    }
+}
+#endif
 
 // ---------- 启动埋点（DM_BOOTPROF=1）：metallib 载入、管线创建（均在提交线程回放中同步发生）、贴图上传、首帧出图 ----------
 // ---------- Boot instrumentation (DM_BOOTPROF=1): metallib loading, pipeline creation (both happen synchronously during replay on the submit thread), texture upload, first-frame present ----------
@@ -2388,6 +2438,21 @@ static void mtl_sub_split(void) {
         if (f.error) { atomic_store(&g_last_commit_error, 1); static int n; if (n++ < 8) MLOG("【红】分段命令缓冲错误 fence=%llu：%s", (unsigned long long)fence_next, f.error.description.UTF8String);
             static int nt; if (chunk_work && nt++ < 6) MLOG("[fault-trace] fence %llu frame %llu work: %s", (unsigned long long)fence_next, (unsigned long long)gpu_f, chunk_work.UTF8String); }
     }];
+#ifdef GAME_MKW
+    unsigned segment = (unsigned)g_sub_chunks;
+    if (report_segment_mode() && segment < REPORT_SEGMENTS_MAX) {
+        if (!g_report_feedback) g_report_feedback = [NSMutableData dataWithLength:REPORT_SEGMENTS_MAX * sizeof(report_feedback)];
+        NSMutableData *feedback = g_report_feedback;
+        report_feedback *slots = feedback.mutableBytes;
+        atomic_init(&slots[segment].end, 0);
+        [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+            report_feedback *s = (report_feedback *)feedback.mutableBytes + segment;
+            report_segment t = report_gpu_times(f);
+            s->start = t.start;
+            atomic_store_explicit(&s->end, t.end, memory_order_release);
+        }];
+    }
+#endif
     if (totk_tl_on()) { uint64_t tlid = totk_tl_commit_id(); totk_tl(TL_COMMIT, tlid, 0);
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { totk_tl_at(TL_GPU, (uint64_t)(fb.GPUStartTime * 1e9), tlid, (uint64_t)(fb.GPUEndTime * 1e9)); }]; }
     id<MTL4CommandBuffer> next = [g_dev newCommandBuffer];
@@ -2438,10 +2503,33 @@ uint64_t mtl_sub_commit(void) {
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; for (dispatch_block_t block in commit_blocks) block(); }];
     uint64_t gpu_f = atomic_load(&g_cur_frame); gpu_tag_begin(gpu_f);
     NSString *cctx = @(cctx_snap());
+#ifdef GAME_MKW
+    const unsigned last_segment = (unsigned)g_sub_chunks;
+    const int timestamp_mode = report_segment_mode();
+    NSMutableData *feedback = g_report_feedback;
+    g_report_feedback = nil;
+#endif
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
         gpu_tag_done(gpu_f, cb.GPUStartTime, cb.GPUEndTime);
         if (cb.error) { atomic_store(&g_last_commit_error, 1); static int n, nv; int victim = [cb.error.description containsString:@"InnocentVictim"]; if (victim ? nv++ < 1 : n++ < 8) MLOG("【红】命令缓冲错误详情 fence=%llu：%s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("【红】出错那次提交的现场 fence=%llu：%s", (unsigned long long)fence, cctx.UTF8String); MLOG("【红】命令缓冲执行出错：%s", cb.error.localizedDescription.UTF8String); }
         int nq = 0, nzero = 0;   // TOTK_OCCL_AUTODUMP: occlusion queries of this submission and how many reported 0
+#ifdef GAME_MKW
+        report_segment segments[REPORT_SEGMENTS_MAX];
+        unsigned segment_count = 0;
+        uint64_t reported = 0, completed = gpu_ticks();
+        if (timestamp_mode && last_segment < REPORT_SEGMENTS_MAX) for (int i = 0; i < n; i++) {
+            if (ops[i].kind != 2 || (ops[i].type != NVN_COUNTER_TYPE_TIMESTAMP && ops[i].type != NVN_COUNTER_TYPE_TIMESTAMP_TOP)) continue;
+            report_feedback *slots = feedback.mutableBytes;
+            for (unsigned j = 0; j < last_segment; j++) {
+                uint64_t end = slots ? atomic_load_explicit(&slots[j].end, memory_order_acquire) : 0;
+                segments[j] = (report_segment){end ? slots[j].start : 0, end};
+            }
+            segments[last_segment] = report_gpu_times(cb);
+            segment_count = last_segment + 1;
+            report_compact_segments(segments, segment_count, timestamp_mode == 1, completed);
+            break;
+        }
+#endif
         for (int i = 0; i < n; i++) {
             if (ops[i].kind == 1) { if (ops[i].mode == 1) *ops[i].val += ops[i].v; else *ops[i].val = ops[i].v; }
             else if (ops[i].kind == 3) {   // 通过采样数：自清零以来各槽之和 | Samples passed: the sum of all slots since the reset
@@ -2462,7 +2550,20 @@ uint64_t mtl_sub_commit(void) {
             }
             // TOTK: NVNcounterData = {counter, timestamp}; TIMESTAMP / TIMESTAMP_TOP reports write counter 0 (the timestamp is the second word).
             // The game's conditional clears depend on that 0 (see cond_eval); other unimplemented counter types also report 0.
-            else { uint64_t t = gpu_ticks(), rec[2] = {0, t}; memcpy((void *)ops[i].addr, rec, sizeof rec); }
+            else {
+                uint64_t t = gpu_ticks();
+#ifdef GAME_MKW
+                if (ops[i].type == NVN_COUNTER_TYPE_TIMESTAMP || ops[i].type == NVN_COUNTER_TYPE_TIMESTAMP_TOP) {
+                    t = completed;
+                    if (ops[i].segment < segment_count) {
+                        report_segment s = segments[ops[i].segment];
+                        t = ops[i].type == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? s.start : s.end;
+                    }
+                    reported = t = MAX(t, reported);
+                }
+#endif
+                uint64_t rec[2] = {0, t}; memcpy((void *)ops[i].addr, rec, sizeof rec);
+            }
         }
         free(ops);
         /* TOTK_OCCL_AUTODUMP=<dir>: when every occlusion query of a frame reported 0 (the game then culls all queried
@@ -10699,17 +10800,52 @@ static int rt_range_same(const p_set_rt *a, const p_set_rt *b) {
         depth.textureType == MTLTextureType2D && color.sampleCount == 1 && depth.sampleCount == 1 &&
         g_pass.reg_gen == g_reg_gen && g_pass.ser_gen == g_ser_gen && g_pass.range_dirty == nvn_dirty_now();
 }
-static int draw_samples_rt(NvProg *pr) {   // 采样附件保持原ser级保守guard，不分级/层 | Sampled attachments keep the original conservative ser-level guard, not split by level/layer
+static int rt_storage_overlap(const tex_t *t, uint64_t addr, uint64_t n) {
+    if (!t || !t->mem) return 0;
+    /* A remapped texture may also alias a disjoint guest range in its physical pool. */
+    if (t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && !t->pool->direct_alias) return 1;
+    uint64_t base = (uint64_t)(uintptr_t)t->mem, size = t->L.size;
+    return !size || (addr >= base ? addr - base < size : base - addr < n);
+}
+static int rt_storage_range(uint64_t addr, uint64_t n) {
+    if (addr && !n) return 1;
+    if (addr > UINT64_MAX - n) return 1;
+    if (!addr) return 0;
+    for (int k = 0; k < R.rt.n && k < 8; k++) if (rt_storage_overlap(R.rt.color[k], addr, n)) return 1;
+    return rt_storage_overlap(R.rt.depth, addr, n);
+}
+static int rt_storage_binding(const nvn_rbind *b, int stage) {
+    if (b->reg >= 16) return 0;  // encode_args uses the dummy buffer for an unbound slot
+    if (b->kind == NVN_RB_SBUFP) {
+        const p_bind_buf *u = &S.ssbo[stage][b->reg];
+        return rt_storage_range(u->addr, u->size);
+    }
+    const p_bind_buf *u = &S.ubo[stage][b->reg];
+    if (!u->addr || u->size < b->off + sizeof(uint64_t)) return 0;
+    if (u->addr > UINT64_MAX - b->off - sizeof(uint64_t)) return 1;
+    uint64_t field = u->addr + b->off, addr = 0;
+    uintptr_t lo, hi;
+    if (rt_storage_range(field, sizeof addr) || !mtl_addr_range(field, sizeof addr, &lo, &hi) ||
+        pend_read(field, &addr, sizeof addr, 0) < 0) return 1;
+    /* The shader supplies a pointer without a length. Prove disjointness up to the end of its pool. */
+    return addr && (!mtl_addr_range(addr, 1, &lo, &hi) || rt_storage_range(addr, hi - addr));
+}
+enum { RT_HAZARD_TEXTURE = 1, RT_HAZARD_STORAGE };
+static int draw_rt_hazard(NvProg *pr) {
     uint64_t rs[9]; int nr = 0;
     for (int k = 0; k < R.rt.n && k < 8; k++) if (R.rt.color[k]) rs[nr++] = R.rt.color[k]->serial;
     if (R.rt.depth) rs[nr++] = R.rt.depth->serial;
-    if (!pr) return 1;
+    if (!pr) return RT_HAZARD_TEXTURE;
     for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
         for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; uint64_t h;
+            if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU) {
+                if (rt_storage_binding(b, st)) return RT_HAZARD_STORAGE;
+                continue;
+            }
             if (b->kind == NVN_RB_IMG) h = b->reg < 32 && sh->stage < 6 ? S.img[sh->stage][b->reg] : 0; else if (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TBUF) h = b->reg < 128 && sh->stage < 6 ? S.tex[sh->stage][b->reg] : 0; else continue;
             int tid = (int)(h & 0xfffff); if (!tid) continue;
             registry_lock(); uint64_t ser = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t.serial : 0; registry_unlock();
-            for (int j = 0; j < nr; j++) if (ser && ser == rs[j]) return 1; } }
+            for (int j = 0; j < nr; j++) if (ser && ser == rs[j]) return RT_HAZARD_TEXTURE; } }
     return 0;
 }
 // 整通道对深度 / 模板的需求（位：1 深度 2 模板；3 = 两项都要或证不了）。从开通道的这次绘制起，按真实回放顺序扫到通道结束：
@@ -13027,8 +13163,15 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
         static int once2; if (!once2++) MLOG("同目标续用：续用通道内绘制要的深度 / 模板平面没挂，在此切开（首例 通道 %llu）", g_stat_pass);
         PD("M %llu 续用通道内绘制要的深度 / 模板平面没挂，在此切开", g_stat_pass); rp_end(); }
     if (g_rt_range_active && (!rt_range_pr_ro(pr) || !S.ds.dt || S.ds.dw || S.ds.st)) rp_end();   // 原encoder边界的外部写可见性不删 | The external write visibility at the original encoder boundary is not removed
-    if (g_rt_merged && draw_samples_rt(pr)) { static int once; if (!once++) MLOG("同目标续用：续用通道内绘制要采样附件，在此切开（首例 通道 %llu）", g_stat_pass);
-        PD("M %llu 续用通道内绘制要采样附件，在此切开", g_stat_pass); rp_end(); }
+    int rt_hazard = g_rt_merged ? draw_rt_hazard(pr) : 0;
+    if (rt_hazard) {
+        const char *reason = rt_hazard == RT_HAZARD_STORAGE ? "storage overlaps an attachment" : "samples an attachment";
+        static unsigned logged;
+        if (!(logged & (1u << rt_hazard))) MLOG("[nvn] split continued render pass %llu: draw %s", g_stat_pass, reason);
+        logged |= 1u << rt_hazard;
+        PD("M %llu split continued pass: draw %s", g_stat_pass, reason);
+        rp_end();
+    }
     // TOTK: the draw samples an attachment whose pixels are still only in tile memory: store them first (att_unstored_read).
     // Not in the second half of a fused pass: it reads the first half's pixels from tile memory by construction (fz_p2_draw).
     uint64_t att_rs[ATT_READS_MAX]; int att_n = att_store_on() ? draw_att_reads(pr, att_rs) : 0;
@@ -16388,6 +16531,50 @@ void mtl_alloc_stats(uint64_t *waits, uint64_t *grown, int *n) { *waits = g_allo
 
 // ---------- TOTK standalone probes for the isolated GPU paths (runtime/gpu_path_probe.m) ----------
 static id<MTLBuffer> probe_buf(NSUInteger n) { id<MTLBuffer> b = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared]; if (!b) MDIE("probe buffer"); res_add(b); return b; }
+#ifdef GAME_MKW
+int mtl_probe_counter_clock(void) {
+    report_segment missing[] = {{1000, 1500}, {0, 0}, {2000, 2500}, {3000, 4000}};
+    report_compact_segments(missing, 4, 1, 9000);
+    if (missing[1].start != 1500 || missing[2].start != 2000 || missing[3].start != 2500 || missing[3].end != 3500)
+        MDIE("counter-clock probe: missing feedback changed a known interval");
+
+    mtl_init();
+    enum { SIZE = 512 * 1024 };
+    id<MTLBuffer> source = probe_buf(SIZE), destination = probe_buf(SIZE);
+    memset(source.contents, 0x5a, SIZE);
+    NVNcounterData reports[6] = {{0}};
+    struct { op_hdr h; uint64_t type, address; op_hdr end; } op = {{OP_REPORT_COUNTER, 24}, 0, 0, {OP_END, 8}};
+    mtl_sub_begin();
+    if (report_segment_mode() != 1) MDIE("counter-clock probe needs DM_NVN_GPU_TS=segment");
+    for (unsigned i = 0; i < 3; i++) {
+        op.type = NVN_COUNTER_TYPE_TIMESTAMP_TOP; op.address = (uintptr_t)&reports[i * 2];
+        mtl_exec((const uint8_t *)&op);
+        enc_b_copy_buffer(blit(), source, 0, destination, 0, SIZE);
+        blit_close();
+        op.type = NVN_COUNTER_TYPE_TIMESTAMP; op.address = (uintptr_t)&reports[i * 2 + 1];
+        mtl_exec((const uint8_t *)&op);
+        if (i == 2) break;
+        mtl_sub_split();
+        const report_feedback *s = g_report_feedback.bytes;
+        uint64_t deadline = gpu_ticks() + 2000000000ull;
+        while (!atomic_load_explicit(&s[i].end, memory_order_acquire) && gpu_ticks() < deadline) usleep(500);
+        if (!atomic_load_explicit(&s[i].end, memory_order_acquire)) MDIE("counter-clock probe: missing GPU feedback for segment %u", i);
+        usleep(12000);  // Make both gaps measurable after the GPU has finished each command buffer.
+    }
+    mtl_sub_commit(); mtl_finish();
+    for (unsigned i = 0; i < 3; i++) {
+        NVNcounterData top = reports[i * 2], end = reports[i * 2 + 1];
+        if (top.counter || end.counter || !top.timestamp || end.timestamp <= top.timestamp ||
+            (i && top.timestamp != reports[i * 2 - 1].timestamp))
+            MDIE("counter-clock probe segment %u: %llu -> %llu", i, top.timestamp, end.timestamp);
+    }
+    if (memcmp(source.contents, destination.contents, SIZE)) MDIE("counter-clock probe: GPU work did not complete");
+    MLOG("[mkw] counter-clock probe: 3 segments, 2 gaps removed, %.3f ms GPU",
+         (reports[5].timestamp - reports[0].timestamp) / 1e6);
+    defer_obj_release(source); defer_obj_release(destination);
+    return 8;
+}
+#endif
 /* widen_u8_gpu over sources at several byte offsets; returns the number of checked values, dies on a mismatch. */
 int mtl_probe_widen(void) {
     mtl_init();
@@ -17585,6 +17772,77 @@ static uint8_t *lp_sc(uint8_t *w, int x, int y, int sw, int sh) { p_scissor s = 
 static uint8_t *lp_prog(uint8_t *w, const prog_t *p) { p_bind_program b = {p, 0x1f}; return lp_rec(w, OP_BIND_PROGRAM, &b, sizeof b); }
 static uint8_t *lp_clear(uint8_t *w, float r, float g, float b, float a) { p_clear_color c = {0, 0xf, {r, g, b, a}}; return lp_rec(w, OP_CLEAR_COLOR, &c, sizeof c); }
 static uint8_t *lp_end(uint8_t *w) { return lp_rec(w, OP_END, NULL, 0); }
+#ifdef GAME_MKW
+int mtl_probe_rt_storage(void) {
+    mtl_init();
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 vs(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1); }\n"
+        "struct Args { const device uint *value [[id(0)]]; };\n"
+        "fragment float4 fs(constant Args &a [[buffer(0)]]) { return a.value[0] == 5 ? float4(0,1,0,1) : float4(1,0,0,1); }\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = totk_msl_library(src, &err);
+    if (!lib) MDIE("RT storage probe shaders: %s", err.localizedDescription.UTF8String);
+    NvShader *vs = [NvShader new], *fs = [NvShader new];
+    vs->fn = [lib newFunctionWithName:@"vs"]; vs->src = src; strcpy(vs->key, "rt-storage-probe-vs");
+    fs->fn = [lib newFunctionWithName:@"fs"]; fs->src = src; fs->stage = 1; strcpy(fs->key, "rt-storage-probe-fs");
+    fs->ae = [fs->fn newArgumentEncoderWithBufferIndex:0]; fs->arg_len = fs->ae.encodedLength;
+    fs->rf.nb = 1;
+    NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs;
+    prog_t program = {.serial = 0xfffffcc0}; serial_put(program.serial, pr);
+
+    enum { W = 8 };
+    const size_t page = getpagesize();
+    void *mem = NULL;
+    if (posix_memalign(&mem, page, 3 * page)) MDIE("RT storage probe pool");
+    memset(mem, 0, 3 * page);
+    for (int i = 0; i < 3; i++) mtl_pool_add((uint8_t *)mem + i * page, page);
+    uintptr_t base = (uintptr_t)mem;
+    *(uint32_t *)base = *(uint32_t *)(base + page) = 5;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:W mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget; desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> color = [g_dev newTextureWithDescriptor:desc];
+    if (!color) MDIE("RT storage probe texture");
+    res_add(color);
+    tex_t t = {.serial = 0xfffffcc1, .mem = mem, .L.size = W * W * 4, .d = {.format = 0x25, .target = 1, .width = W, .height = W, .depth = 1, .levels = 1}};
+    p_set_rt rt = {.n = 1, .color = {&t}};
+    serial_put(t.serial, color);
+    id<MTLBuffer> readback = probe_buf(W * W * 4);
+    int checked = 0;
+    for (int indirect = 0; indirect < 2; indirect++) for (int overlap = 0; overlap < 2; overlap++) {
+        uint64_t address = overlap ? base : base + page;
+        *(uint64_t *)(base + 2 * page) = address;
+        p_bind_buf bind = {.stage = 1, .addr = indirect ? base + 2 * page : address, .size = 8};
+        fs->rf.b[0] = (nvn_rbind){.kind = indirect ? NVN_RB_SBUFU : NVN_RB_SBUFP, .reg = 0, .aid = 0};
+        uint8_t ops[1024], *w = lp_prog(ops, &program);
+        w = lp_rec(w, indirect ? OP_BIND_UBO : OP_BIND_SSBO, &bind, sizeof bind);
+        w = lp_rec(w, OP_SET_RT, &rt, sizeof rt);
+        w = lp_sc(w, 0, 0, W, W);
+        w = lp_clear(w, 0, 0, 0, 1);
+        w = lp_draw(w, 0);
+        w = lp_rec(w, OP_SET_RT, &rt, sizeof rt);
+        lp_end(lp_draw(w, 0));
+        memset(&R, 0, sizeof R);
+        mtl_sub_begin();
+        uint64_t pass = g_stat_pass;
+        mtl_exec(ops);
+        if (g_stat_pass - pass != 1u + (unsigned)overlap) MDIE("RT storage probe: indirect %d overlap %d opened %llu passes", indirect, overlap, g_stat_pass - pass);
+        rp_end();
+        enc_b_copy_texture_buffer(blit(), color, 0, 0, MTLOriginMake(0,0,0), MTLSizeMake(W,W,1), readback, 0, W * 4, W * W * 4);
+        mtl_sub_commit(); mtl_finish();
+        const uint32_t *pixels = readback.contents;
+        for (unsigned i = 0; i < W * W; i++) {
+            if (pixels[i] != 0xff00ff00) MDIE("RT storage probe: indirect %d overlap %d pixel %u was %#x", indirect, overlap, i, pixels[i]);
+            checked++;
+        }
+        checked++;
+    }
+    memset(&R, 0, sizeof R); memset(&S, 0, sizeof S);
+    serial_del(program.serial); serial_del(t.serial);
+    for (int i = 0; i < 3; i++) mtl_pool_del((uint8_t *)mem + i * page);
+    defer_obj_release(color); defer_obj_release(readback); free(mem);
+    return checked;
+}
+#endif
 static uint32_t lp_px(int k) { return (uint32_t)lroundf(255.f * (float)(k + 1) / 64.f) | 64u << 8 | 128u << 16 | 255u << 24; }   // the draw's colour (R from the draw number)
 typedef struct { __unsafe_unretained id<MTLTexture> tex; int level, layers, size; uint32_t want[6][64]; } lp_img;   // tex: held by the probe's locals
 static void lp_fill(lp_img *im, int layer, int x0, int x1, uint32_t v) { for (int y = 0; y < im->size; y++) for (int x = x0; x < x1 && x < im->size; x++) im->want[layer][y * im->size + x] = v; }
