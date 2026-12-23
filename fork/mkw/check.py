@@ -28,6 +28,11 @@ def check(work, gpu):
                  logs / f'{name}.log', cwd=tree)
         subprocess.run([exe], cwd=tree, check=True, timeout=30)
     if gpu:
+        exe = tree / 'build/check-traffic-palette'
+        port.run(['xcrun', 'clang', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
+                  'tests/traffic_palette.m', '-framework', 'Foundation', '-framework', 'Metal', '-o', exe],
+                 logs / 'traffic-palette.log', cwd=tree)
+        subprocess.run([exe], cwd=tree, check=True, timeout=30)
         gfx = Path('third_party/d2r_gfx/gfx')
         sources = [gfx / path for path in ('nvn/nvn_tex.c', 'tex/nvn_deswizzle.c', 'tex/nvn_deswizzle_gpu.m')]
         for name, extra in (('switch2_gob', []), ('sparse_tex', [gfx / 'tex/nvn_sparse_tex.m'])):

@@ -19,6 +19,9 @@
 #include "nvn_mtl.h"
 #include "nvn_obj.h"
 #include "nvn2_shader.h"
+#ifdef GAME_MKW
+#include "mkw_traffic_palette.h"
+#endif
 #include "nvn_impl.h"   // NVN_BLOCKING: release the guest core only while a write-back waits
 #include "../tex/nvn_fmt_mtl.h"
 #include "../tex/nvn_deswizzle.h"
@@ -5513,6 +5516,9 @@ static void shmap_load(void) {
 } @end
 @implementation NvFunctionCache @end
 @interface NvShader : NSObject { @public id<MTLFunction> fn; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, range_ro, writes_depth, lay_ok; uint8_t drv_scanned[3];   /* drv_scanned (TOTK): driver segment c0 / c2 reads found by drv_scan in the MSL but missing from the reflection json */ /* lay_ok (TOTK): vertex MSL can write the layer (1) or not (-1), 0 = not checked yet; writes_depth (TOTK): the fragment function has a [[depth(...)]] output, so its pipeline needs a depth attachment */ const char *builtin; uint64_t logged; char key[80]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
+#ifdef GAME_MKW
+    BOOL traffic_palette;
+#endif
     int mesh_kind, mesh_threads, mesh_payload, mesh_notask; id<MTLFunction> mesh_zero;
     uint16_t texture_slots[NVN_REFL_MAXB]; uint8_t texture_count, texture_plan_ready;
     uint8_t guard_idx[NVN_REFL_MAXB], guard_count, guard_plan_ready;   // TOTK: the bindings upd_guard_stage looks at (storage / typed buffers), from the reflection once
@@ -5984,6 +5990,11 @@ static NvShader *shader_load(NSString *pc, int stage) {
     // TOTK: runtime translations are MSL source compiled here (macOS allows runtime compilation); the OS caches compiled code.
     NSString *rt_src = totk_rt_file([pc stringByAppendingString:@".metal"]);
     int rt = [NSFileManager.defaultManager fileExistsAtPath:rt_src];
+    BOOL traffic_palette = NO;
+#ifdef GAME_MKW
+    traffic_palette = stage == 5 && mkw_traffic_palette_shader(pc);
+    if (traffic_palette && !rt) return nil;
+#endif
     NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", g_msl_dir, pc];
     id<MTLLibrary> lib = nil;
     if (rt) {
@@ -5992,7 +6003,9 @@ static NvShader *shader_load(NSString *pc, int stage) {
            seed, so the pipelines made here describe the very libraries an iPhone loads (pipeline archives built on the
            Mac for an iPhone GPU with metal-tt). */
         static int device_libs = -1; if (device_libs < 0) { const char *dl = getenv("TOTK_SHADER_DEVICE_LIBS"); device_libs = dl && !strcmp(dl, "1"); }
-        if (device_libs)
+        if (!traffic_palette && device_libs)
+#else
+        if (!traffic_palette)
 #endif
         {
         // iOS: the variant precompiled on the Mac (ios/tools/build_metallibs.sh, same options) if it came in shaders.pack
@@ -6001,7 +6014,12 @@ static NvShader *shader_load(NSString *pc, int stage) {
         }
         if (!lib) { NSData *raw = [NSData dataWithContentsOfFile:rt_src options:0 error:&e];
 #ifdef GAME_MKW
-                    raw = msl_base_instance_fix(raw);
+                    if (traffic_palette) {
+                        NSString *src = raw ? [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] : nil;
+                        NSString *patched = mkw_traffic_palette_msl(src);
+                        if (!patched) return nil;   // the runtime cache will replace the old 4 KiB translation
+                        raw = [patched dataUsingEncoding:NSUTF8StringEncoding];
+                    } else raw = msl_base_instance_fix(raw);
 #endif
 #if !TARGET_OS_IPHONE
                     if (raw && (lib = shader_lib_prebuilt(raw))) atomic_fetch_add(&g_rt_prebuilt, 1);
@@ -6016,6 +6034,9 @@ static NvShader *shader_load(NSString *pc, int stage) {
     if (!lib || !j) { MLOG("【红】加载着色器失败 %s：%s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "无反射 json"); return nil; }
     if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("【红】着色器 %s 的翻译链版本 %s 与本宿主期望的 %s 不符", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
     NvShader *o = [NvShader new];
+#ifdef GAME_MKW
+    o->traffic_palette = traffic_palette;
+#endif
     char err[160];
     if (nvn_refl_from_json(j, &o->rf, err, sizeof err)) { MLOG("【红】着色器 %s 反射转换失败：%s", pc.UTF8String, err); return nil; }
     if (rt_range_on()) o->range_ro=rt_range_bindings_ro(j);
@@ -13556,6 +13577,14 @@ static void dispatch(const p_dispatch *dp) {
     else { if (g_blit) { enc_b_end(g_blit); g_blit = nil; } ce = pg_compute(); }
     enc_c_pso(ce, ps);
     if (!pre) encode_args(ce, cs, 5, 0);
+#ifdef GAME_MKW
+    if (cs->traffic_palette) {
+        __unsafe_unretained id<MTLBuffer> scratch;
+        uint64_t gpu;
+        arena_alloc_u(MKW_TRAFFIC_PALETTE_BYTES, &scratch, NULL, &gpu);
+        enc_c_args(ce, gpu, MKW_TRAFFIC_PALETTE_BUFFER);
+    }
+#endif
     if (atomic_load(&g_draw_log) > 0) MLOG("[uw] F%llu pass %llu dispatch cs %.8s grid %dx%dx%d", (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass, cs->key, dp->x, dp->y, dp->z);
     if (g_ind_cs_args) {   // MKW: the GPU copies the game's {x, y, z} into the driver segment, then dispatches from them
         void *ab; uint64_t ao, ag;

@@ -21,3 +21,8 @@ static inline int nvn2_lengths(const uint8_t *ctl, uint32_t *inst, uint32_t *c1,
     *inst = nvn2_word(ctl, 0x38); *c1 = nvn2_word(ctl, 0x40); *total = nvn2_word(ctl, 0x44);
     return *inst && *inst <= *c1 && *c1 <= *total && *total <= (16u << 20);
 }
+static inline uint32_t nvn2_compute_shared(const uint8_t *ctl) {
+    // The fourth word of the NVN2 compute layout follows the three local dimensions (nxnative shader_split.py).
+    uint32_t size = nvn2_word(ctl, 0x64);
+    return size <= 49152u ? (size + 15u) & ~15u : 0;
+}

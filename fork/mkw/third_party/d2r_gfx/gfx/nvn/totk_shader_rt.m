@@ -11,6 +11,9 @@
 #include <TargetConditionals.h>
 #include "totk_shader_rt.h"
 #include "nvn2_shader.h"
+#ifdef GAME_MKW
+#include "mkw_traffic_palette.h"
+#endif
 #include "dmsh_chain.h"
 #include "../../host/hle.h"
 #include <CommonCrypto/CommonDigest.h>
@@ -329,19 +332,18 @@ static NSString *stage_name(int stage) { return stage == 0 ? @"vs" : stage == 1 
    code_out: the code is handed back instead, to be written by the job that translates it (rt_job_run): an atomic file
    write on the submit thread took 10-30 ms, 0.42 s of the long frames of a session that met 1,670 new variants. */
 /* compute_shared.h: a compute kernel above 4 KiB of shared memory gets its own variant name (the size is in its request). */
-static NSDictionary *shared_key(NSDictionary *answers, int stage, const uint8_t *control) {
-    uint32_t sh = stage == 5 ? totk_rt_compute_shared_request(control) : 0;
-    if (!sh) return answers;
-    NSMutableDictionary *k = [answers mutableCopy]; k[@"shared"] = @(sh); return k;
+static NSDictionary *shared_key(NSDictionary *answers, uint32_t shared) {
+    if (!shared) return answers;
+    NSMutableDictionary *k = [answers mutableCopy]; k[@"shared"] = @(shared); return k;
 }
 static NSMutableDictionary *variant_request(NSString *shader, int stage, const uint8_t *control, const uint8_t *code,
-                                            NSDictionary *answers, NSArray *local, NSData **code_out) {
+                                            NSDictionary *answers, NSArray *local, uint32_t shared, NSData **code_out) {
     uint32_t c1o, c1t, inst = 0; int ampere = nvn2_control(control);
     if (ampere) { if (!nvn2_lengths(control, &inst, &c1o, &c1t)) die("invalid NVN2 shader lengths"); }
     else { memcpy(&c1o, control + 0x700, 4); memcpy(&c1t, control + 0x704, 4); }
     if (!c1t || c1t > 16u << 20 || c1o > c1t || (!ampere && stage != 5 && c1o < 0x30)) die("shader %s: code area %#x / c1 %#x", shader.UTF8String, c1t, c1o);
     if (!stage_name(stage)) die("shader %s: NVN stage %d has no translation chain (tessellation/geometry)", shader.UTF8String, stage);
-    uint8_t md[32]; NSData *ad = [json_string(shared_key(answers, stage, control)) dataUsingEncoding:NSUTF8StringEncoding]; CC_SHA256(ad.bytes, (CC_LONG)ad.length, md);
+    uint8_t md[32]; NSData *ad = [json_string(shared_key(answers, shared)) dataUsingEncoding:NSUTF8StringEncoding]; CC_SHA256(ad.bytes, (CC_LONG)ad.length, md);
     NSString *variant = [NSString stringWithFormat:@"%@-%@", shader, hex(md, 6)];
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
@@ -358,7 +360,7 @@ static NSMutableDictionary *variant_request(NSString *shader, int stage, const u
         if (stage == 5) rq[@"nvn2_cs"] = @[@(control[0xb1]), @(control[0xb2]), @(control[0xb3]), @((unsigned)control[0xba] | (unsigned)control[0xbb] << 8), @(control[0xa9] * 4)];
     }
     if (local) rq[@"local"] = local;
-    if (stage == 5 && totk_rt_compute_shared_request(control)) rq[@"shared"] = @(totk_rt_compute_shared_request(control));   // compute_shared.h
+    if (shared) rq[@"shared"] = @(shared);
     rq[@"depth_minus_w"] = totk_depth_near_minus_w() ? @YES : @NO;   // nvnDeviceSetDepthMode: NEAR_IS_MINUS_W needs the GL -> Metal clip-z conversion in every vertex shader
     /* A fragment shader's early fragment tests: control byte +0x718 of the 0x880-byte sections (the NVN driver reads it as
        a fragment flag and the Switch tests depth before the shader). Breath of the Wild's shorter sections (the size word
@@ -574,12 +576,19 @@ void totk_rt_submit_stats(uint64_t *wait_n, uint64_t *wait_ns, uint64_t *sync_n,
 
 NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, const uint8_t *code, NSDictionary *answers, NSArray *local, int may_defer) {
     uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint32_t shared = 0;
+    if (stage == 5) shared = nvn2_control(control) ? nvn2_compute_shared(control) : totk_rt_compute_shared(control);
+#ifdef GAME_MKW
+    // shortcut: only the audited palette kernels can exceed Metal's 32 KiB, until other kernels have a lowering.
+    if (shared > 32768u && !mkw_traffic_palette_shader(shader)) shared = 0;
+#endif
+    if (shared <= TOTK_RT_SHARED_DEFAULT) shared = 0;
     pthread_mutex_lock(&g_rt_lock);
     // Called for the game's actual shader bytes, including when a prepared
     // variant already exists. Old cache files alone never become observed keys.
     totk_shader_observed_note(observed_keys_state(), shader);
-    NSString *found = variant_lookup(shader, answers, stage == 5 ? totk_rt_compute_shared_request(control) : 0);
-    for (NSMutableArray *job; !found && !may_defer && (job = g_rt_pending[shader]); found = variant_lookup(shader, answers, stage == 5 ? totk_rt_compute_shared_request(control) : 0)) {
+    NSString *found = variant_lookup(shader, answers, shared);
+    for (NSMutableArray *job; !found && !may_defer && (job = g_rt_pending[shader]); found = variant_lookup(shader, answers, shared)) {
         if ([job[0] intValue] == RT_JOB_QUEUED) { job[0] = @(RT_JOB_TAKEN); [g_rt_pending removeObjectForKey:shader]; break; }
         uint64_t w0 = dm_wait_stats_enabled() ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         pthread_cond_wait(&g_rt_done, &g_rt_lock);
@@ -592,7 +601,8 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     }
     if (found || g_rt_pending[shader]) { pthread_mutex_unlock(&g_rt_lock); return found; }
     NSData *code_bytes = nil;   // written by the job when it is not translated here
-    NSMutableDictionary *rq = variant_request(shader, stage, control, code, answers, local, may_defer && !no_translator() ? &code_bytes : NULL);
+    NSMutableDictionary *rq = variant_request(shader, stage, control, code, answers, local, shared,
+                                             may_defer && !no_translator() ? &code_bytes : NULL);
     if (no_translator()) { record_miss(shader, rq, answers); pthread_mutex_unlock(&g_rt_lock); return nil; }
     BOOL existed = [NSFileManager.defaultManager fileExistsAtPath:[totk_rt_dir() stringByAppendingFormat:@"/%@_b.metal", rq[@"variant"]]];   // a re-translation of a broken variant is not a new one
     if (may_defer == 2) { urgent_translate(shader, rt_job_new(shader, stage, rq, existed, code_bytes)); pthread_mutex_unlock(&g_rt_lock); return nil; }
