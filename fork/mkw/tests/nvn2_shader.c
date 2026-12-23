@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../third_party/d2r_gfx/gfx/nvn/nvn2_shader.h"
+#include "../third_party/d2r_gfx/gfx/nvn/compute_shared.h"
 int main(int argc, char **argv) {
     uint8_t ctl[0x100] = {0}, code[4] = {0}; uint32_t inst, c1, total;
     uint32_t words[] = {0x98761234, 0xc9}; memcpy(ctl, words, sizeof words);
@@ -9,6 +10,12 @@ int main(int argc, char **argv) {
     assert(nvn2_lengths(ctl, &inst, &c1, &total));
     n = 5 << 10; memcpy(code, &n, 4); assert(nvn2_stage(ctl, code) == 1);
     ctl[0x56] = 5; assert(nvn2_stage(ctl, code) == 5);
+    n = 49152; memcpy(ctl + 0x64, &n, 4);
+    assert(nvn2_compute_shared(ctl) == 49152);
+    assert(!totk_rt_msl_shared_ok("threadgroup spvUnsafeArray<uint, 1024> t;", 49152));
+    assert(totk_rt_msl_shared_ok("threadgroup spvUnsafeArray<uint, 12288> t;", 49152));
+    n = 4096; memcpy(ctl + 0x64, &n, 4);
+    assert(nvn2_compute_shared(ctl) == TOTK_RT_SHARED_DEFAULT);
     ctl[0x56] = 6; assert(nvn2_stage(ctl, code) == 6);
     ctl[0x56] = 7; assert(nvn2_stage(ctl, code) == 7);
     for (int i = 1; i + 1 < argc; i += 2) {
