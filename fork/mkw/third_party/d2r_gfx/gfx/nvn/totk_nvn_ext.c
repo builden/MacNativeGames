@@ -33,12 +33,16 @@ NVN_NOPROTO(nvnCommandBufferInsertCheckpointStatic, void, NVNcommandBuffer *c, u
 NVN_NOPROTO(nvnCommandBufferInsertCheckpointDynamic, void, NVNcommandBuffer *c, uint32_t id, const char *s) { (void)c; (void)id; (void)s; }
 NVN(nvnDeviceIsExternalDebuggerAttached, NVNboolean, const NVNdevice *d) { (void)d; return 0; }
 
-// ---------- Timestamps: counters are written in Tegra 19.2 MHz ticks (gpu_ticks in nvn_mtl.m) ----------
+// ---------- Timestamps: NVN2 reports nanoseconds, NVN reports 19.2 MHz ticks ----------
 NVN(nvnDeviceGetCurrentTimestampInNanoseconds, uint64_t, const NVNdevice *d) {
     (void)d; mach_timebase_info_data_t tb; mach_timebase_info(&tb); return (uint64_t)((__uint128_t)mach_absolute_time() * tb.numer / tb.denom);   // TOTK: GetSystemTick's base (mach_absolute_time, no sleep), see gpu_ticks
 }
 NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNcounterData *c) {
+#ifdef GAME_MKW
+    (void)d; return c->timestamp;
+#else
     (void)d; return c->timestamp / 12 * 625 + c->timestamp % 12 * 625 / 12;
+#endif
 }
 
 // ---------- Memory pools and buffers: unified memory, CPU and GPU views are coherent ----------
