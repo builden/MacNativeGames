@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build Mario Kart World.app from your own copy of Mario Kart World 1.0.0 (Switch 2) in one command.
 
-    python3.14 scripts/build_mkw.py --game "MKW.nsp" [--work MKW_build] [--out "Mario Kart World.app"]
-    python3.14 scripts/build_mkw.py --dump "/path/to/base" [--dump-romfs directory|image]
+    python3.14 scripts/build_mkw.py --game "MKW.nsp" [--release] [--work MKW_build] [--out "Mario Kart World.app"]
+    python3.14 scripts/build_mkw.py --dump "/path/to/base" [--dump-romfs directory|image] [--external-romfs] [--release]
                                     [--firmware DIR | --shared-fonts DIR]
 
 The game file is an NSP of Mario Kart World 1.0.0 (0400C3F00006E000) dumped from your own console and decrypted with your
@@ -16,8 +16,8 @@ Steps (each is skipped when its verified output is already there, so a stopped r
  3. the system fonts, when --firmware or --shared-fonts is given (the game runs without them: it carries its own)
  4. the game binary, the shader translation chain (make shader-tools: SPIRV-Cross, the nxnative SM86 frontend and the
     Ampere service, from pinned sources; needs the .NET 10 SDK and network access once), the launcher
- 5. the app: the NSP or indexed dump files as a signed data bundle in Contents/Helpers (APFS clones on the same volume;
-    no second copy of the game data; signed once), checked once by macOS
+ 5. the app: a signed data bundle in Contents/Helpers (APFS clones on the same volume), or a reference to the original
+    extracted RomFS with --external-romfs, checked by the same runtime verifier
 
 There is no startup shader set: each shader is translated the first time the game draws it (a short stutter), then
 cached. Everything this writes stays in the work folder, which Git ignores: it holds game data, so never share or commit
@@ -283,8 +283,13 @@ def prepare_work(work, python, logs):
     tree = work / 'mkw'
     tree.mkdir(parents=True, exist_ok=True)
     excludes = [f'--exclude=/{name}' for name in ('extracted', 'rewritten', 'build', 'analysis', '.venv', 'MKW_build')]
-    run(['rsync', '-rlpD', '--checksum', '--exclude=__pycache__', '--exclude=*.app/', *excludes, f'{GAME_DIR}/', f'{tree}/'],
+    run(['rsync', '-rlpD', '--checksum', '--exclude=__pycache__', '--exclude=*.app/',
+         '--exclude=/runtime/play_report.h', *excludes, f'{GAME_DIR}/', f'{tree}/'],
         logs / 'sources.log')
+    report_header = (GAME_DIR / 'runtime/play_report.h').resolve(strict=True)
+    staged_header = tree / 'runtime/play_report.h'
+    if staged_header.is_symlink() or not staged_header.is_file() or staged_header.read_bytes() != report_header.read_bytes():
+        clone(report_header, staged_header)
     venv = work / 'venv'
     if not (venv / 'bin/python').exists():
         say('1. Python environment for the build tools')
@@ -621,12 +626,30 @@ def stage_shader_seed(cache, seed, chain):
     say(f'5. app: prepared startup cache with {shaders} shaders')
 
 
-def step_app(tree, game, out, logs, have_fonts, shader_cache=None):
+def stage_app_romfs(tree, game, app, romfs_dir, logs, external_romfs=False):
+    indexed = tree / f'extracted/{VERSION}/romfs'
+    kind = (indexed / 'romfs.source').read_text().split(' ', 1)[0]
+    if external_romfs:
+        if kind != 'directory' or not game.is_dir() or not romfs_valid(indexed, game):
+            raise BuildError('external RomFS must be the unchanged extracted directory used to build the index')
+        source = (game / 'romfs').resolve(strict=True)
+        say('5. app: using the original RomFS directory in place')
+    else:
+        bundle = data_bundle(tree, game, logs)
+        copy_tree(bundle, app / 'Contents/Helpers' / bundle.name)
+        data_root = app / 'Contents/Helpers' / bundle.name / 'Contents/Resources'
+        data = data_root / ('romfs' if kind == 'directory' else 'game.nsp')
+        source = os.path.relpath(data, romfs_dir)
+    (romfs_dir / 'romfs.source').write_text(f'{kind} {source}\n')
+
+
+def step_app(tree, game, out, logs, have_fonts, shader_cache=None, external_romfs=False, release=False):
     tmp = out.with_name(out.name + '.partial')
     if tmp.exists():
         remove_tree(tmp)
     res = tmp / 'Contents/Resources/totk'   # the launcher's game folder (app/launcher.m)
-    clone(tree / 'build/mkw-native', res / 'build/totk-native')
+    native = res / 'build/totk-native'
+    clone(tree / 'build/mkw-native', native)
     files = ['build/shader-tools.json', 'build/spirv-cross/spirv-cross', f'extracted/{VERSION}/romfs/runtime-index.bin', f'extracted/{VERSION}/romfs/index.json',
              'tools/wrap_mesh_stage.py', 'tools/dmsh_meshstage.py', 'tools/prepare_ampere_jobs.py']   # the mesh-stage wrapper and its imports
     files += [f'rewritten/{VERSION}/{m}.patched.bin' for m in MODULES]
@@ -640,19 +663,13 @@ def step_app(tree, game, out, logs, have_fonts, shader_cache=None):
         stage_shader_seed(shader_cache, res / 'build/shader-seed', record['chain'])
     if have_fonts:
         copy_tree(tree / 'extracted/firmware/shared-fonts', res / 'extracted/firmware/shared-fonts')
-    bundle = data_bundle(tree, game, logs)   # after the copies above: signing it is slow
-    copy_tree(bundle, tmp / 'Contents/Helpers' / bundle.name)
-    romfs_dir = res / f'extracted/{VERSION}/romfs'
-    kind = (tree / f'extracted/{VERSION}/romfs/romfs.source').read_text().split(' ', 1)[0]
-    data_root = tmp / 'Contents/Helpers' / bundle.name / 'Contents/Resources'
-    if kind == 'directory':
-        rel = os.path.relpath(data_root / 'romfs', romfs_dir)
-        source = f'directory {rel}'
-    else:
-        rel = os.path.relpath(data_root / 'game.nsp', romfs_dir)
-        source = f'{kind} {rel}'
-    (romfs_dir / 'romfs.source').write_text(source + '\n')   # runtime/romfs.c: relative to the RomFS folder
-    clone(tree / 'build/app-launcher', tmp / f'Contents/MacOS/{EXECUTABLE}')
+    stage_app_romfs(tree, game, tmp, res / f'extracted/{VERSION}/romfs', logs, external_romfs)
+    launcher = tmp / f'Contents/MacOS/{EXECUTABLE}'
+    clone(tree / 'build/app-launcher', launcher)
+    if release:
+        say('5. app: stripping local symbols from the optimized Release executables')
+        run(['xcrun', 'strip', '-S', '-x', native, launcher], logs / 'strip-release.log')
+        run(['codesign', '--force', '--sign', '-', native], logs / 'sign-release-runtime.log')
     info = dict(CFBundleDevelopmentRegion='en', CFBundleExecutable=EXECUTABLE, CFBundleIdentifier=BUNDLE_ID, CFBundleName=APP_NAME,
                 CFBundleDisplayName=APP_NAME, CFBundlePackageType='APPL', CFBundleShortVersionString=EXPECTED['display_version'],
                 CFBundleVersion='1', LSMinimumSystemVersion='26.0', NSHighResolutionCapable=True,
@@ -682,10 +699,13 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     source = ap.add_mutually_exclusive_group(required=True)
     source.add_argument('--game', type=Path, help='your Mario Kart World 1.0.0 NSP, decrypted with your own keys')
-    source.add_argument('--dump', type=Path, help='or your dumped 1.0.0 game folder (exefs/ and romfs/); --work and the app '
-                        'must be on the same APFS volume for direct directory reads')
+    source.add_argument('--dump', type=Path, help='or your dumped 1.0.0 game folder (exefs/ and romfs/); '
+                        'use --external-romfs to keep its data outside the app')
     ap.add_argument('--dump-romfs', choices=('directory', 'image'), default='directory',
                     help='RomFS storage for --dump: read files directly (default), or pack one image')
+    ap.add_argument('--external-romfs', action='store_true',
+                    help='read the original --dump romfs/ directory at runtime without bundling game data')
+    ap.add_argument('--release', action='store_true', help='strip local symbols from the packaged native runtime and launcher')
     ap.add_argument('--work', type=Path, help='work folder (default: MKW_build next to the game file)')
     ap.add_argument('--out', type=Path, help='the app to write (default: next to the game file)')
     ap.add_argument('--shader-cache', type=Path, help='seed the app with a local MKW shader cache from the same translation chain')
@@ -694,6 +714,8 @@ def main(argv):
     fonts.add_argument('--firmware', type=Path, help='optional: an unpacked firmware NCA folder with the six system fonts')
     fonts.add_argument('--shared-fonts', type=Path, help='optional: a font folder an earlier build verified (manifest.json + six .bfttf)')
     a = ap.parse_args(argv)
+    if a.external_romfs and (not a.dump or a.dump_romfs != 'directory'):
+        raise BuildError('--external-romfs requires --dump with directory RomFS')
     t0 = time.time()
     dump = a.dump and a.dump.expanduser().resolve()
     if dump:
@@ -710,18 +732,20 @@ def main(argv):
         home = game
     keys = a.keys and a.keys.expanduser().resolve()
     work = a.work.expanduser().resolve() if a.work else home.parent / 'MKW_build'
-    out = a.out.expanduser().resolve() if a.out else home.parent / f'{APP_NAME}.app'
+    app_name = f'{APP_NAME} - Release' if a.release else APP_NAME
+    out = a.out.expanduser().resolve() if a.out else home.parent / f'{app_name}.app'
     work, out = outside_source(work), outside_source(out)
     if out.suffix != '.app':
         raise BuildError(f'the output must end in .app: {out}')
     pinned_deps(*DEPS)
     work.mkdir(parents=True, exist_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
-    data_dev = (os.stat(work).st_dev if a.dump_romfs == 'image' else os.stat(dump).st_dev) if dump else os.stat(game).st_dev
-    if os.stat(work).st_dev != data_dev or os.stat(out.parent).st_dev != data_dev:
-        if dump and a.dump_romfs == 'image':
-            raise BuildError('the work folder and app output must be on the same volume for the packed RomFS image')
-        raise BuildError('the work folder and app must be on the same volume as the directly read game data')
+    if not a.external_romfs:
+        data_dev = (os.stat(work).st_dev if a.dump_romfs == 'image' else os.stat(dump).st_dev) if dump else os.stat(game).st_dev
+        if os.stat(work).st_dev != data_dev or os.stat(out.parent).st_dev != data_dev:
+            if dump and a.dump_romfs == 'image':
+                raise BuildError('the work folder and app output must be on the same volume for the packed RomFS image')
+            raise BuildError('the work folder and app must be on the same volume as the directly read game data')
     logs = work / 'logs/build'
     need = 30 if dump and a.dump_romfs == 'image' and not (work / f'mkw/extracted/{VERSION}/romfs/romfs.bin').is_file() else 6
     if shutil.disk_usage(work).free / 2**30 < need:
@@ -734,7 +758,8 @@ def main(argv):
                             shared_fonts=a.shared_fonts and a.shared_fonts.expanduser().resolve())
     step_binary(tree, logs, have_fonts)
     say(f'5. app: assembling {out}')
-    step_app(tree, game, out, logs, have_fonts, a.shader_cache and a.shader_cache.expanduser().resolve())
+    step_app(tree, game, out, logs, have_fonts, a.shader_cache and a.shader_cache.expanduser().resolve(),
+             external_romfs=a.external_romfs, release=a.release)
     run([LSREGISTER, '-f', out], logs / 'register-app.log')
     say('5. app: macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
     r = subprocess.run([out / f'Contents/MacOS/{EXECUTABLE}', '--check'], capture_output=True, text=True, timeout=1800)

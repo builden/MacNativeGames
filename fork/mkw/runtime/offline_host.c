@@ -89,10 +89,6 @@ static const char *socket_ntop(int family, const void *in, char *out, uint32_t s
 /* ---------- nn::crypto ---------- */
 static void random_bytes(void *out, uint64_t n) { arc4random_buf(out, (size_t)n); }
 
-/* ---------- play reports: nothing is reported from an offline host ---------- */
-static uint32_t ok_result(void) { return 0; }
-static void nothing(void) { }
-
 /* ---------- nn::settings ---------- */
 /* The SDK builds the language's code through the settings service; the table is the system's fixed one. */
 static unsigned char language_is(const int *language, const char *code) {
@@ -130,9 +126,7 @@ void *runtime_offline_override(const char *name) {
         {"_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", socket_down}, {"_ZN2nn6socket11EventFdReadEiPm", socket_down},
         {"_ZN2nn6socket12EventFdWriteEim", socket_down},
         {"_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm", random_bytes},
-        {"_ZN2nn5prepo10PlayReportC1Ev", nothing}, {"_ZN2nn5prepo10PlayReport10SetEventIdEPKc", ok_result},
-        {"_ZN2nn5prepo10PlayReport9SetBufferEPvm", ok_result}, {"_ZN2nn5prepo10PlayReport3AddEPKcl", ok_result},
-        {"_ZN2nn5prepo10PlayReport3AddEPKcS3_", ok_result}, {"_ZN2nn6socket6SocketEiii", socket_down},
+        {"_ZN2nn6socket6SocketEiii", socket_down},
         {"_ZN2nn6socket4BindEiPK8sockaddrj", socket_down},
         {"_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_", socket_addr_info},
         {"_ZN2nn6socket12FreeAddrInfoEP8addrinfo", socket_free_addr_info}, {"_ZN2nn6socket8InetNtopEiPKvPcj", socket_ntop},

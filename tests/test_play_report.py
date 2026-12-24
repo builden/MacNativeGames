@@ -81,7 +81,8 @@ ANSWERS = ['save result 0 clears 1', 'save for a user result 0 clears 2', 'send 
 
 def games():
     """[(name, its folder, clang switches)] for every game with a runtime."""
-    return runtimes() + [(name, GAMES / 'totk', ['-DGAME_TOTK_RT=1', *defines]) for name, defines in ALSO.items()]
+    return (runtimes() + [(name, GAMES / 'totk', ['-DGAME_TOTK_RT=1', *defines]) for name, defines in ALSO.items()]
+            + [('mkw', GAMES.parent / 'fork/mkw', ['-DGAME_MKW=1'])])
 
 
 def tables(runtime):

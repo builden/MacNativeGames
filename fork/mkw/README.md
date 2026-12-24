@@ -18,6 +18,13 @@ app can clone the game files without duplicating their data blocks:
 python3.14 fork/mkw/scripts/build_mkw.py --dump "/path/to/MKW [ROM]/base"
 ```
 
+For several local test builds, use `--external-romfs` with `--dump`. Each app reads the same original `romfs/`
+directory from its recorded absolute path and verifies it against the bundled index and content fingerprint. The app
+and work folder may be on other volumes. Keep the dump at that path while using the app.
+
+Use `--release` to package the optimized runtime and launcher with their local symbols stripped. The work folder retains
+the symbols for diagnostics.
+
 Use `--dump-romfs image` to keep the packed-image path instead. That writes a roughly 23 GB `romfs.bin` in the work
 folder before the app clones it; the work folder and app output must share a volume, but the source dump may be elsewhere.
 Both dump modes check the ExeFS against the pinned 1.0.0 hashes. An extracted folder has no NCA IVFC tree, so its RomFS

@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
@@ -31,6 +32,30 @@ class ExtractedRomfsTests(unittest.TestCase):
             self.assertEqual(manifest['romfs_size'], 11)
             self.assertEqual(manifest['romfs_sha256'], hashlib.sha256(b'firstsecond').hexdigest())
             self.assertEqual((output / 'romfs.source').read_text(), f'directory {source.resolve()}\n')
+
+    def test_external_app_reads_the_indexed_dump_without_bundling_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump = root / 'Original Dump'
+            source = dump / 'romfs'
+            source.mkdir(parents=True)
+            data = source / 'track.bin'
+            data.write_bytes(b'original')
+            work = root / 'work'
+            build_mkw.index_romfs_directory(source, work / 'extracted/mkw/romfs')
+            app = root / 'MKW.app'
+            romfs = app / 'Contents/Resources/totk/extracted/mkw/romfs'
+            romfs.mkdir(parents=True)
+
+            with patch.object(build_mkw, 'data_bundle') as bundle:
+                build_mkw.stage_app_romfs(work, dump, app, romfs, root / 'logs', external_romfs=True)
+                bundle.assert_not_called()
+
+            self.assertEqual((romfs / 'romfs.source').read_text(), f'directory {source.resolve()}\n')
+            self.assertFalse((app / 'Contents/Helpers').exists())
+            data.write_bytes(b'changed!')
+            with self.assertRaisesRegex(build_mkw.BuildError, 'unchanged extracted directory'):
+                build_mkw.stage_app_romfs(work, dump, app, romfs, root / 'logs', external_romfs=True)
 
 
 if __name__ == '__main__':
