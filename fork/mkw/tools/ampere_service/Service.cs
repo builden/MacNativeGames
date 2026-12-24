@@ -28,6 +28,7 @@ static class ShaderService
     // TOTK (NVN 55): combined texture handles bound with nvnCommandBufferBindTexture live at c2+0x20, 32 slots of 8 bytes
     // (measured over 300 pixel and 400 vertex shaders of the game); separate textures stay at 0x168, samplers at 0x568.
     const int CombinedBase = 0x20, CombinedSlots = 32;
+    const long TaskStorageBase = 0x670, MeshStorageBase = 0x770; // NVN2 slots start here (nxnative #1186).
     static readonly string[] Xc = { "--msl", "--msl-version", "20300", "--msl-argument-buffers", "--msl-texture-buffer-native", "--msl-pad-fragment-output" };
     // Driver-segment words the replay fills, per stage (nvn_mtl.m drv_fillable / encode_args): c0 storage-buffer table of the
     // stage, compute thread-group counts (0x200) and uniform-buffer table (0x210), vertex point-size limit (0x610) and
@@ -35,7 +36,7 @@ static class ShaderService
     static readonly Dictionary<string, (long lo, long hi)[]> DrvFillC0 = new()
     {
         ["vs"] = new[] { (0x110L, 0x210L), (0x610L, 0x620L), (0x640L, 0x650L) }, ["ps"] = new[] { (0x510L, 0x610L) }, ["cs"] = new[] { (0x200L, 0x410L) },
-        ["ts"] = new[] { (0x610L, 0x710L) }, ["ms"] = new[] { (0x710L, 0x810L) },
+        ["ts"] = new[] { (TaskStorageBase, TaskStorageBase + 0x100) }, ["ms"] = new[] { (MeshStorageBase, MeshStorageBase + 0x100) },
     };
     static readonly (long lo, long hi)[] DrvFillC2 = { (0x20, 0x120), (0x168, 0x568), (0x568, 0x968) };
     static readonly Dictionary<string, string> StagePrefix = new() { ["vs"] = "vp", ["ps"] = "fp", ["cs"] = "cp" };
@@ -298,7 +299,7 @@ static class ShaderService
             }
             binds.Add(e);
         }
-        long? @base = stage switch { "vs" => 0x110, "cs" => 0x310, "ps" => 0x510, "ts" => 0x610, "ms" => 0x710, _ => null };
+        long? @base = stage switch { "vs" => 0x110, "cs" => 0x310, "ps" => 0x510, "ts" => TaskStorageBase, "ms" => MeshStorageBase, _ => null };
         List<JsonObject> sbSorted = res["sbufs"].AsArray().Select(b => b.AsObject()).OrderBy(b => Long(b["binding"])).ToList();   // stable, as sorted()
         foreach (JsonObject e in binds)
         {

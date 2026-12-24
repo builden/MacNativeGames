@@ -8,6 +8,9 @@ The four shared runtime files used by MKW are checked in with their source revis
 [`upstream-sources.json`](mkw/upstream-sources.json). To update them, replace the affected files and their pins together,
 then run the MKW checks. The codec libraries and .NET SDK still come from the repository's pinned `tools/deps` recipes.
 
+Use the [nxnative comparison](mkw/tools/NXNATIVE_SYNC.md) when updating MKW's shader frontend or Metal runtime. It
+records the reviewed nxnative revision, the matching local code and the checks for each candidate.
+
 ## Replay an upstream update
 
 `upstream/main` tracks the upstream repository. `fork/base` records the accepted upstream commit and `fork/patches`

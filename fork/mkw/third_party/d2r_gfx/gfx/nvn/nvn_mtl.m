@@ -5984,16 +5984,22 @@ void mtl_variant_stats(uint64_t *n, uint64_t *ns, uint64_t *pre, uint64_t *bg, u
    fills (encode_args): c0 storage-buffer table at 0x110 (vertex) / 0x310 (compute) / 0x510 (fragment), 16 bytes per slot
    {address, size}; compute thread-group counts {x, y, z} at 0x200 and uniform-buffer table at 0x210; vertex point-size
    limit at 0x610; c2 texture / sampler handle tables. Anything else reads 0 and is reported. */
+static int c0_storage_base(int stage) {
+    switch (stage) {
+    case 0: return 0x110;
+    case 1: return 0x510;
+    case 3: return 0x670;
+    case 4: return 0x770;
+    case 5: return 0x310;
+    default: return -1;
+    }
+}
 static int drv_fillable(int stage, int bank, unsigned off) {
     if (bank == 2) return (off >= 0x20 && off < 0x120) || (off >= 0x168 && off < 0x968);
-    switch (stage) {
-    case 0: return (off >= 0x110 && off < 0x210) || off == 0x610 || off == 0x640;
-    case 1: return off >= 0x510 && off < 0x610;
-    case 5: return off >= 0x200 && off < 0x410;
-    case 3: return off >= 0x610 && off < 0x710;
-    case 4: return off >= 0x710 && off < 0x810;
-    default: return 0;
-    }
+    int base = c0_storage_base(stage);
+    return (base >= 0 && off >= (unsigned)base && off < (unsigned)base + 0x100) ||
+           (stage == 0 && (off == 0x610 || off == 0x640)) ||
+           (stage == 5 && off >= 0x200 && off < 0x310);
 }
 /* TOTK 2026-10-16: does the function store through storage binding `name` (spirv-cross names: `(*spvDescriptorSet0.fp_s0)._m0[...] = ...`
    for stores, `&(*spvDescriptorSet0.fp_s1)` for atomics)? The reflection's rw was never set (shader_service.py tested the wrong
@@ -9586,7 +9592,7 @@ static int driver_cache_on(void) {
 static void driver_bank_fill(uint8_t *d, int bank, int stage) {
     memset(d, 0, 0xA00);
     if (bank == 0) {
-        int base = stage == 0 ? 0x110 : stage == 5 ? 0x310 : stage == 1 ? 0x510 : stage == 3 ? 0x610 : stage == 4 ? 0x710 : -1;
+        int base = c0_storage_base(stage);
         if (base < 0) RED_ONCE(45, "阶段 %d 的着色器读驱动段 c0，存储缓冲表基址未实测", stage);
         else for (int r = 0; r < 16; r++) { uint64_t a = S.ssbo[stage][r].addr; uint32_t n = (uint32_t)S.ssbo[stage][r].size; memcpy(d + base + 16 * r, &a, 8); memcpy(d + base + 16 * r + 8, &n, 4); }
         if (stage == 5) {   // TOTK: compute thread-group counts {x, y, z} (gl_NumWorkGroups) and the uniform-buffer table {address, size}
@@ -17631,6 +17637,24 @@ int mtl_probe_drv_c0(void) {
         if (c1_reads_bounded(@"float a = (*spvDescriptorSet0.fp_c1)._m0[ 3].x;", 256)) MDIE("c1 probe: an index that is not a plain integer was accepted"); checked++;
         if (c1_reads_bounded(nil, 256)) MDIE("c1 probe: a shader without source was accepted"); checked++;
     }
+#ifdef GAME_MKW
+    for (int stage = 3; stage <= 4; stage++) {
+        unsigned base = stage == 3 ? 0x670 : 0x770;
+        uint8_t bank[0xA00];
+        p_bind_buf slot = {.stage = stage, .addr = 0x123456789abcdef0ull, .size = 0x1234};
+        S.ssbo[stage][0] = slot;
+        driver_bank_fill(bank, 0, stage);
+        S.ssbo[stage][0] = (p_bind_buf){0};
+        uint64_t addr;
+        uint32_t size;
+        memcpy(&addr, bank + base, sizeof addr);
+        memcpy(&size, bank + base + 8, sizeof size);
+        if (addr != slot.addr || size != slot.size || !drv_fillable(stage, 0, base) ||
+            drv_fillable(stage, 0, base - 16) || drv_fillable(stage, 0, base + 0x100))
+            MDIE("drv-c0 probe: NVN2 stage %d storage table has the wrong base", stage);
+        checked++;
+    }
+#endif
     NvProg *pr = [NvProg new]; pr->sh[5] = cs;
     prog_t p = {0}; p.serial = 0xfffffd00; serial_put(p.serial, pr);
     const size_t PG = 16384; uint32_t *mem = NULL;
